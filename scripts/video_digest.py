@@ -1,0 +1,593 @@
+# -*- coding: utf-8 -*-
+r"""
+Single-video full digest: metadata + platform subtitles + keyframes -> index.md
+
+Usage:
+    python video_digest.py "https://www.bilibili.com/video/BVxxxx"
+    python video_digest.py "https://www.bilibili.com/video/BVxxxx?p=2" --json
+    python video_digest.py "https://www.youtube.com/watch?v=xxxx" --json
+    python video_digest.py "/path/to/video.mp4" --json
+    python video_digest.py <src> --no-frames          # Subtitles & metadata only
+    python video_digest.py <src> --whisper            # Optional local transcription if no subtitles
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sys
+import tempfile
+import time
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bili_common as bc
+import video_scene_frames as vsf
+
+OUT_ROOT = Path(os.environ.get("VIDEO_DIGEST_OUT") or "./video-digest-out")
+_LOG_TO_STDERR = False
+
+
+def log(msg):
+    stream = sys.stderr if _LOG_TO_STDERR else sys.stdout
+    print(msg, file=stream)
+
+
+def gather_bili(
+    src,
+    cookie,
+    enable_whisper=False,
+    whisper_model="base",
+    whisper_lang=None,
+    include_summary=True,
+    include_comments=True,
+):
+    """Fetch Bilibili metadata, chapters, subtitles, optional official AI summary & top comments."""
+    bvid, page = bc.parse_bili_ref(src)
+    if not bvid:
+        raise bc.BiliError("从链接里认不出 BV 号: %s" % src)
+    view = bc.get_view_or_raise(bvid, cookie)
+    page_info = bc.pick_page_info(view, page=page)
+    cid = page_info.get("cid")
+    aid = view.get("aid")
+    duration = float(page_info.get("duration") or view.get("duration") or 0)
+    title = (view.get("title") or "").strip()
+    part = page_info.get("part") or ""
+    actual_page = page_info.get("page") or 1
+    total_pages = page_info.get("total_pages") or 1
+    owner = view.get("owner") or {}
+    author = owner.get("name") or ""
+    up_mid = owner.get("mid")
+    desc = (view.get("desc") or "").strip()
+
+    text, src_label, lan, segs = bc.get_subtitles_full(
+        bvid, cid, aid, cookie, warn_fn=log
+    )
+    if not text and cid and enable_whisper:
+        log("[字幕] 平台无可用字幕，尝试 faster-whisper 转录...")
+        got, w_segs, w_lan, err = bc.whisper_transcribe(
+            bvid,
+            cid,
+            duration=duration,
+            cookie=cookie,
+            model_size=whisper_model,
+            language=whisper_lang,
+            log_fn=log,
+        )
+        if got:
+            text, src_label, lan, segs = got, "Whisper", w_lan, w_segs
+        else:
+            log("[字幕] Whisper 未成功: %s" % err)
+
+    chapters = bc.get_chapters(bvid, cid, cookie) if include_summary else []
+    official_summary = bc.get_official_summary(bvid, cid, up_mid, cookie) if include_summary else None
+    comments = bc.get_top_comments(aid, cookie, limit=5) if include_comments else []
+
+    url = "https://www.bilibili.com/video/%s" % bvid
+    if actual_page > 1:
+        url = "%s?p=%d" % (url, actual_page)
+
+    info = {
+        "kind": "bilibili",
+        "bvid": bvid,
+        "page": actual_page,
+        "part": part,
+        "total_pages": total_pages,
+        "cid": cid,
+        "title": title,
+        "author": author,
+        "duration": duration,
+        "desc": desc,
+        "transcript": text,
+        "segments": segs,
+        "sub_src": src_label,
+        "lan": lan,
+        "url": url,
+        "chapters": chapters,
+        "official_summary": official_summary,
+        "comments": comments,
+    }
+    return info, view
+
+
+def fetch_ytdlp_subtitles(url, workdir, timeout=60):
+    """Try downloading platform/auto subtitles via yt-dlp without downloading video."""
+    workdir = Path(workdir)
+    workdir.mkdir(parents=True, exist_ok=True)
+    tmpl = str(workdir / "sub.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--skip-download",
+        "--write-subs",
+        "--write-auto-subs",
+        "--sub-langs", "zh-Hans,zh-CN,zh,en.*,en",
+        "--sub-format", "vtt/srt/best",
+        "--no-playlist",
+        "--no-warnings",
+        "-o", tmpl,
+        str(url),
+    ]
+    try:
+        r = vsf.run(cmd, timeout=timeout)
+    except FileNotFoundError:
+        return "", "无字幕", "", []
+    except Exception:
+        return "", "无字幕", "", []
+
+    if r.returncode != 0 and not list(workdir.glob("sub.*")):
+        return "", "无字幕", "", []
+
+    sub_files = [
+        p for p in workdir.glob("sub.*")
+        if p.suffix.lower() in (".vtt", ".srt") and p.stat().st_size > 0
+    ]
+    if not sub_files:
+        return "", "无字幕", "", []
+
+    def _sub_rank(p: Path):
+        name = p.name.lower()
+        is_zh = any(k in name for k in (".zh-hans.", ".zh-cn.", ".zh."))
+        is_en = ".en." in name or ".en-" in name
+        ext_pri = 0 if p.suffix.lower() == ".vtt" else 1
+        return (0 if is_zh else (1 if is_en else 2), ext_pri, p.name)
+
+    chosen = sorted(sub_files, key=_sub_rank)[0]
+    try:
+        raw = chosen.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return "", "无字幕", "", []
+
+    segs = bc.parse_vtt_srt(raw)
+    if not segs:
+        return "", "无字幕", "", []
+
+    parts = chosen.stem.split(".")
+    lan = parts[-1] if len(parts) >= 2 else ""
+    text = "".join(s[2] for s in segs)
+    return text, "平台字幕", lan, segs
+
+
+def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=None):
+    meta = vsf.probe(path) or {}
+    duration = meta.get("duration") or 0
+    text, src_label, lan, segs = "", "无字幕（本地文件）", "", []
+    if enable_whisper:
+        got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+            path,
+            duration=duration,
+            model_size=whisper_model,
+            language=whisper_lang,
+            log_fn=log,
+        )
+        if got:
+            text, src_label, lan, segs = got, "Whisper", w_lan, w_segs
+        else:
+            log("[字幕] Whisper 未成功: %s" % err)
+    return {
+        "kind": "local",
+        "bvid": "",
+        "page": 1,
+        "part": "",
+        "total_pages": 1,
+        "cid": None,
+        "title": Path(path).stem,
+        "author": "",
+        "duration": duration,
+        "desc": "",
+        "transcript": text,
+        "segments": segs,
+        "sub_src": src_label,
+        "lan": lan,
+        "url": str(path),
+    }
+
+
+def _sheet_header_desc(sheet_meta: dict) -> str:
+    if not sheet_meta:
+        return "联系表（每格标时间，先看这个定位再挑原图）："
+    cols = sheet_meta.get("cols") or "?"
+    rows = sheet_meta.get("rows") or "?"
+    orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
+    return "联系表（%s×%s %s，每格标时间，先看这个定位再挑原图）：" % (cols, rows, orient)
+
+
+def render_md(info, frames, points):
+    norm_frames = bc.normalize_frames(frames, representative_only=True)
+    dur = int(info.get("duration") or 0)
+    heading = info.get("title") or "未命名视频"
+    if info.get("total_pages", 1) > 1 and info.get("part"):
+        heading = "%s (P%d: %s)" % (heading, info.get("page", 1), info["part"])
+
+    lines = ["# %s" % heading, ""]
+    lines.append("- 来源：%s" % info["url"])
+    if info.get("author"):
+        lines.append("- UP：%s" % info["author"])
+    lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
+    lines.append("- 字幕来源：%s%s" % (
+        info["sub_src"],
+        ("（%s）" % info["lan"]) if info.get("lan") else "",
+    ))
+    lines.append("- 画面帧：%d 张" % len(norm_frames))
+    lines.append("- 处理时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M"))
+    lines.append("")
+
+    official_summary = info.get("official_summary")
+    ai_note = info.get("ai_summary") or (
+        "包含 B 站平台自动生成的官方 AI 总结（已单独标注）" if official_summary else ""
+    )
+    lines.append(bc.material_notice(ai_note, source_kind=info.get("kind", "bilibili")))
+    if info.get("desc"):
+        lines += ["## 简介", "", info["desc"][:1500], ""]
+
+    chapters = info.get("chapters") or []
+    page = info.get("page") or 1
+    if chapters:
+        lines += ["## 视频章节", ""]
+        for ch in chapters:
+            t_ch = float(ch.get("from") or 0)
+            ts_str = "%02d:%02d" % (int(t_ch) // 60, int(t_ch) % 60)
+            jump = bc.bili_jump(info.get("url", ""), t_ch, page=page)
+            link = "[%s](%s)" % (ts_str, jump) if jump else "`%s`" % ts_str
+            lines.append("- %s %s" % (link, ch.get("title") or "章节"))
+        lines.append("")
+
+    if official_summary:
+        lines += ["## B站官方 AI 总结（平台生成，仅供参考）", ""]
+        if official_summary.get("summary"):
+            lines.append(official_summary["summary"])
+            lines.append("")
+        for sec in (official_summary.get("outline") or []):
+            t_sec = float(sec.get("timestamp") or 0)
+            ts_sec = "%02d:%02d" % (int(t_sec) // 60, int(t_sec) % 60)
+            lines.append("- **%s** (`%s`)" % (sec.get("title") or "要点", ts_sec))
+            for pt in (sec.get("points") or []):
+                t_pt = float(pt.get("timestamp") or 0)
+                ts_pt = "%02d:%02d" % (int(t_pt) // 60, int(t_pt) % 60)
+                lines.append("  - `%s` %s" % (ts_pt, pt.get("content") or ""))
+        if official_summary.get("outline"):
+            lines.append("")
+
+    comments = info.get("comments") or []
+    if comments:
+        lines += ["## 评论区精选（置顶 / 高赞）", ""]
+        for cm in comments:
+            tag = "[置顶] " if cm.get("pinned") else ""
+            author = cm.get("author") or "用户"
+            likes = int(cm.get("likes") or 0)
+            lines.append("- %s**%s**（👍 %d）：%s" % (tag, author, likes, cm.get("text") or ""))
+        lines.append("")
+
+    lines += [
+        "## 字幕全文（%d 字）" % len(info.get("transcript") or ""),
+        "",
+        (bc.format_transcript(info.get("segments") or [])
+         or info.get("transcript") or "（无可用字幕）"),
+        "",
+    ]
+
+    if norm_frames:
+        segs = info.get("segments") or []
+        sheets = info.get("contact_sheets") or []
+        sheet_meta = info.get("sheet_layout") or {}
+        lines += ["## 画面帧（%d 张）" % len(norm_frames), ""]
+        if sheets:
+            lines += [_sheet_header_desc(sheet_meta)]
+            for s in sheets:
+                lines.append("- `%s`" % s)
+            lines.append("")
+        page = info.get("page") or 1
+        for item in norm_frames:
+            t, f = item["t"], item["file"]
+            row = "- `%6.1fs` %s" % (t, os.path.basename(f))
+            cue = bc.line_at(segs, t)
+            if cue:
+                row += "  「%s」" % cue
+            jump = bc.bili_jump(info.get("url", ""), t, page=page)
+            if jump:
+                row += "  [%02d:%02d](%s)" % (int(t) // 60, int(t) % 60, jump)
+            lines.append(row)
+        lines.append("")
+    return "\n".join(lines)
+
+
+def _emit_json(payload: dict):
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+def main():
+    ap = argparse.ArgumentParser(description="单条视频完整档案（元数据 + 字幕 + 画面帧）")
+    ap.add_argument("source", help="B站链接、其他站点 URL，或本地路径")
+    ap.add_argument("-o", "--out", default=str(OUT_ROOT), help="输出根目录")
+    ap.add_argument("--no-frames", action="store_true", help="只取字幕不出帧")
+    ap.add_argument("--whisper", action="store_true", help="无字幕时用本地 faster-whisper 转录（可选）")
+    ap.add_argument("--whisper-model", default="base", help="Whisper 模型大小（默认 base）")
+    ap.add_argument("--whisper-lang", default=None, help="Whisper 指定语种（默认自动识别）")
+    ap.add_argument("--max-frames", type=int, default=40)
+    ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐")
+    ap.add_argument("--no-comments", action="store_true", help="不抓取置顶与高赞评论")
+    ap.add_argument("--no-summary", action="store_true", help="不抓取 B 站官方 AI 总结与章节")
+    ap.add_argument("--force", action="store_true", help="已有档案也重跑")
+    ap.add_argument("--json", action="store_true", help="以 JSON 格式输出摘要到 stdout（适合 Agent 调用）")
+    a = ap.parse_args()
+
+    global _LOG_TO_STDERR
+    prev_vd_log = _LOG_TO_STDERR
+    prev_vsf_log = vsf._LOG_TO_STDERR
+    prev_vsf_cookie = vsf._COOKIE
+    _LOG_TO_STDERR = bool(a.json)
+    vsf._LOG_TO_STDERR = bool(a.json)
+
+    t0 = time.time()
+    src = a.source
+    tmp = None
+
+    log("=" * 56)
+    log("单条视频档案  %s" % datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    log("=" * 56)
+
+    try:
+        if (not a.no_frames) or (not vsf.is_bili(src)) or a.whisper:
+            bc.require_ffmpeg(need_ffprobe=True)
+        bili_view = None
+        is_anonymous_bili = False
+        if vsf.is_bili(src):
+            _, raw_cookie = bc.load_cred_optional()
+            is_anonymous_bili = not bool(raw_cookie)
+            effective_cookie = raw_cookie or bc.ensure_anon_cookie("")
+            if effective_cookie:
+                vsf._COOKIE = effective_cookie
+            info, bili_view = gather_bili(
+                src,
+                effective_cookie,
+                enable_whisper=bool(a.whisper),
+                whisper_model=a.whisper_model,
+                whisper_lang=a.whisper_lang,
+                include_summary=not a.no_summary,
+                include_comments=not a.no_comments,
+            )
+            folder_name = bc.out_name(info["bvid"], info["title"], page=info.get("page", 1))
+            process_src = src
+        elif vsf.is_url(src):
+            tmp = Path(tempfile.mkdtemp(prefix="vd_"))
+            log("[1/3] 获取链接元数据与平台字幕...")
+            url_meta = vsf.ytdlp_meta(src)
+            folder_name = vsf.url_folder_name(src, url_meta)
+            text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
+
+            probe_dir_pre = Path(a.out) / folder_name
+            if not a.force and bc.already_processed(probe_dir_pre):
+                log("[跳过] 已有档案：%s" % probe_dir_pre)
+                log("        要重跑加 --force")
+                if a.json:
+                    _emit_skip_json(probe_dir_pre, folder_name)
+                return 0
+
+            need_video = (not a.no_frames) or (not text and a.whisper)
+            local_vid = None
+            local_meta = {}
+            if need_video:
+                log("[1/3] 下载（非B站源）...")
+                local_vid = vsf.fetch_url(src, tmp, "high")
+                local_meta = vsf.probe(str(local_vid)) or {}
+
+            duration = float(url_meta.get("duration") or local_meta.get("duration") or 0)
+            if not text and a.whisper and local_vid:
+                got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                    str(local_vid),
+                    duration=duration,
+                    model_size=a.whisper_model,
+                    language=a.whisper_lang,
+                    log_fn=log,
+                )
+                if got:
+                    text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
+                else:
+                    log("[字幕] Whisper 未成功: %s" % err)
+
+            info = {
+                "kind": "url",
+                "bvid": "",
+                "page": 1,
+                "part": "",
+                "total_pages": 1,
+                "cid": None,
+                "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
+                "author": url_meta.get("uploader") or "",
+                "duration": duration,
+                "desc": url_meta.get("description") or "",
+                "transcript": text,
+                "segments": segs,
+                "sub_src": sub_label,
+                "lan": lan,
+                "url": url_meta.get("webpage_url") or src,
+            }
+            process_src = str(local_vid) if local_vid else src
+        else:
+            info = gather_local(
+                src,
+                enable_whisper=bool(a.whisper),
+                whisper_model=a.whisper_model,
+                whisper_lang=a.whisper_lang,
+            )
+            folder_name = bc.out_name("", info["title"])
+            process_src = src
+
+        log("[元数据] %s | %d 秒" % (info["title"], int(info.get("duration") or 0)))
+        log("[字幕] %s，%d 字" % (info["sub_src"], len(info.get("transcript") or "")))
+        if is_anonymous_bili and not info.get("transcript"):
+            log("[提示] 当前未登录 B 站，AI 字幕和部分高清流通常需要登录；可运行 python scripts/bili_login.py 扫码一次。")
+
+        probe_dir = Path(a.out) / folder_name
+        if not a.force and bc.already_processed(probe_dir):
+            log("[跳过] 已有档案：%s" % probe_dir)
+            log("        要重跑加 --force")
+            if a.json:
+                _emit_skip_json(probe_dir, folder_name, info, anonymous_bili=is_anonymous_bili)
+            return 0
+
+        frames, points = [], []
+        out = probe_dir
+        if not a.no_frames:
+            log("[抽帧] 开始...")
+            try:
+                chapter_anchors = [c["from"] for c in (info.get("chapters") or [])]
+                got = vsf.process(
+                    process_src,
+                    Path(a.out),
+                    max_frames=a.max_frames,
+                    min_gap=8.0,
+                    pct=90.0,
+                    sample_fps=3.0,
+                    dry=False,
+                    gap=0.5,
+                    force=a.force,
+                    snap_stable=not a.no_snap,
+                    name_override=folder_name,
+                    bili_view=bili_view,
+                    must_include=chapter_anchors,
+                )
+                frames = bc.normalize_frames(got.get("frames"), representative_only=True)
+                points = got.get("points") or []
+                info["contact_sheets"] = got.get("contact_sheets") or []
+                info["sheet_layout"] = got.get("sheet_layout") or {}
+                info["video_kind"] = got.get("video_kind")
+                out = Path(a.out) / got["name"]
+            except Exception as e:
+                log("[抽帧] 失败（不影响字幕档案）: %s" % e)
+
+        out.mkdir(parents=True, exist_ok=True)
+        md = out / "index.md"
+        bc.atomic_write(md, render_md(info, frames, points))
+        meta_path = out / "meta.json"
+        bc.atomic_write(
+            meta_path,
+            json.dumps(
+                {
+                    "info": info,
+                    "points": points,
+                    "frames": frames,
+                    "contact_sheets": info.get("contact_sheets") or [],
+                    "sheet_layout": info.get("sheet_layout") or {},
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+        )
+
+        st_v = {}
+        frame_pairs = [(f["t"], f["file"]) for f in frames]
+        problems = bc.verify_archive(
+            out,
+            frames=frame_pairs,
+            segs=info.get("segments") or [],
+            md_path=str(md),
+            stats=st_v,
+        )
+        for p in problems:
+            log("[自检] %s" % p)
+        if st_v.get("shell"):
+            log("[自检] 空壳（无字幕、无简介），结构完整，不是故障")
+
+        log("-" * 56)
+        log("完成：%d 张帧，用时 %.1f 秒" % (len(frames), time.time() - t0))
+        log("档案：%s" % md)
+
+        if a.json:
+            _emit_json({
+                "ok": True,
+                "name": out.name,
+                "out_dir": str(out),
+                "index_md": str(md),
+                "meta_json": str(meta_path),
+                "contact_sheets": info.get("contact_sheets") or [],
+                "sheet_layout": info.get("sheet_layout") or {},
+                "frame_count": len(frames),
+                "subtitle_source": info.get("sub_src") or "",
+                "subtitle_chars": len(info.get("transcript") or ""),
+                "video_kind": info.get("video_kind"),
+                "duration": info.get("duration"),
+                "chapters_count": len(info.get("chapters") or []),
+                "comments_count": len(info.get("comments") or []),
+                "has_official_summary": bool(info.get("official_summary")),
+                "anonymous_bili": is_anonymous_bili,
+                "skipped": False,
+            })
+        return 0
+    except bc.BiliError as e:
+        if a.json:
+            _emit_json({"ok": False, "error": str(e)})
+        else:
+            print("[失败] %s" % e, file=sys.stderr)
+        return 1
+    except Exception as e:
+        if a.json:
+            _emit_json({"ok": False, "error": str(e)[:300]})
+        else:
+            print("[异常] %s" % str(e)[:200], file=sys.stderr)
+        return 1
+    finally:
+        _LOG_TO_STDERR = prev_vd_log
+        vsf._LOG_TO_STDERR = prev_vsf_log
+        vsf._COOKIE = prev_vsf_cookie
+        if tmp and tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None, anonymous_bili: bool = False):
+    meta_path = out_dir / "meta.json"
+    info = dict(fallback_info or {})
+    frames, sheets, layout = [], [], {}
+    if meta_path.exists():
+        try:
+            j = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(j.get("info"), dict):
+                info = j["info"]
+            frames = bc.normalize_frames(j.get("frames"), representative_only=True)
+            sheets = j.get("contact_sheets") or info.get("contact_sheets") or []
+            layout = j.get("sheet_layout") or info.get("sheet_layout") or {}
+        except Exception:
+            pass
+    _emit_json({
+        "ok": True,
+        "name": folder_name,
+        "out_dir": str(out_dir),
+        "index_md": str(out_dir / "index.md"),
+        "meta_json": str(meta_path) if meta_path.exists() else None,
+        "contact_sheets": sheets,
+        "sheet_layout": layout,
+        "frame_count": len(frames),
+        "subtitle_source": info.get("sub_src") or "",
+        "subtitle_chars": len(info.get("transcript") or ""),
+        "video_kind": info.get("video_kind"),
+        "duration": info.get("duration"),
+        "chapters_count": len(info.get("chapters") or []),
+        "comments_count": len(info.get("comments") or []),
+        "has_official_summary": bool(info.get("official_summary")),
+        "anonymous_bili": bool(anonymous_bili),
+        "skipped": True,
+    })
+
+
+if __name__ == "__main__":
+    sys.exit(main())

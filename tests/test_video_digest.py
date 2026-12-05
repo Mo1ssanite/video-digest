@@ -1,0 +1,819 @@
+# -*- coding: utf-8 -*-
+"""
+Offline unit & integration tests for video-digest.
+Zero real network requests, zero GPU/Whisper invocation.
+"""
+import contextlib
+import email.message
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+from PIL import Image
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS_DIR))
+
+import bili_common as bc  # noqa: E402
+import bili_login as bl  # noqa: E402
+import video_digest as vd  # noqa: E402
+import video_scene_frames as vsf  # noqa: E402
+
+
+class VideoDigestTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="vd_unit_")
+        self.out_dir = Path(self.tmp) / "out"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._orig_env = dict(os.environ)
+        self._orig_vsf_cookie = vsf._COOKIE
+        vsf._COOKIE = ""
+
+    def tearDown(self):
+        vsf._COOKIE = self._orig_vsf_cookie
+        os.environ.clear()
+        os.environ.update(self._orig_env)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+
+class TestCommonAndSubtitles(VideoDigestTestBase):
+    def test_1_bili_ref_multipart_and_jump(self):
+        bvid, page = bc.parse_bili_ref("https://www.bilibili.com/video/BV1xx411c7mD?p=3&spm_id_from=333")
+        self.assertEqual(bvid, "BV1xx411c7mD")
+        self.assertEqual(page, 3)
+
+        bvid1, page1 = bc.parse_bili_ref("BV1xx411c7mD")
+        self.assertEqual(bvid1, "BV1xx411c7mD")
+        self.assertEqual(page1, 1)
+
+        view = {
+            "cid": 100,
+            "duration": 600,
+            "pages": [
+                {"page": 1, "cid": 101, "part": "开篇", "duration": 120},
+                {"page": 2, "cid": 102, "part": "核心原理", "duration": 240},
+                {"page": 3, "cid": 103, "part": "实战演示", "duration": 240},
+            ],
+        }
+        pinfo = bc.pick_page_info(view, page=3)
+        self.assertEqual(pinfo["cid"], 103)
+        self.assertEqual(pinfo["part"], "实战演示")
+        self.assertEqual(pinfo["duration"], 240.0)
+        self.assertEqual(pinfo["total_pages"], 3)
+
+        self.assertEqual(bc.out_name("BV1xx411c7mD", "教程标题", page=1), "BV1xx411c7mD_教程标题")
+        self.assertEqual(bc.out_name("BV1xx411c7mD", "教程标题", page=3), "BV1xx411c7mD_P3_教程标题")
+        self.assertEqual(
+            bc.bili_jump("https://www.bilibili.com/video/BV1xx411c7mD", 75, page=3),
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=75",
+        )
+        self.assertEqual(
+            bc.bili_jump("https://www.bilibili.com/video/BV1xx411c7mD?p=3", 75, page=3),
+            "https://www.bilibili.com/video/BV1xx411c7mD?p=3&t=75",
+        )
+
+    def test_2_load_cred_optional_priority_and_fallback(self):
+        # Missing file -> graceful anonymous empty cookie
+        missing = Path(self.tmp) / "nonexistent.json"
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(missing)
+        cred, ck = bc.load_cred_optional()
+        self.assertEqual(cred, {})
+        self.assertEqual(ck, "")
+
+        # Credential file present
+        cred_file = Path(self.tmp) / "cred.json"
+        cred_file.write_text(json.dumps({"sessdata": "s_file", "bili_jct": "j_file"}), encoding="utf-8")
+        os.environ["BILIBILI_CRED_PATH"] = str(cred_file)
+        cred2, ck2 = bc.load_cred_optional()
+        self.assertEqual(cred2["sessdata"], "s_file")
+        self.assertIn("SESSDATA=s_file", ck2)
+
+        # Env var BILIBILI_COOKIE takes precedence
+        os.environ["BILIBILI_COOKIE"] = "SESSDATA=s_env; bili_jct=j_env"
+        _, ck3 = bc.load_cred_optional()
+        self.assertEqual(ck3, "SESSDATA=s_env; bili_jct=j_env")
+
+    def test_3_parse_vtt_srt_and_rolling_dedupe(self):
+        vtt = """WEBVTT
+Kind: captions
+Language: en
+
+NOTE ignore this block
+
+00:00:01.000 --> 00:00:03.000 align:start position:0%
+Hello <c>world</c>
+
+00:00:03.000 --> 00:00:05.500
+Hello world this is a test
+
+00:00:05.500 --> 00:00:07.000
+Hello world this is a test
+"""
+        segs = bc.parse_vtt_srt(vtt)
+        self.assertEqual(len(segs), 2)
+        self.assertEqual(segs[0][2], "Hello world")
+        self.assertEqual(segs[1][2], "this is a test")
+        self.assertAlmostEqual(segs[1][1], 7.0)
+
+        srt = """1
+00:00:01,500 --> 00:00:04,200
+第一句台词
+
+2
+00:00:05,000 --> 00:00:08,000
+<i>第二句台词</i>
+"""
+        segs2 = bc.parse_vtt_srt(srt)
+        self.assertEqual(len(segs2), 2)
+        self.assertEqual(segs2[0][2], "第一句台词")
+        self.assertEqual(segs2[1][2], "第二句台词")
+
+
+class TestAlgorithmsAndSheets(VideoDigestTestBase):
+    def test_4_snap_to_stable_shifts_blur_peak_not_continuous_motion(self):
+        # Sharp transition peak at idx=2 (t=1.0), blur at idx=3 (t=1.33), calm at idx=4 (t=1.67)
+        times = np.array([0.33, 0.67, 1.0, 1.33, 1.67, 2.0], dtype=np.float32)
+        scores = np.array([0.2, 0.2, 25.0, 18.0, 0.5, 0.3], dtype=np.float32)
+        snapped = vsf.snap_to_stable(2, scores, times, fps=3.0, max_lookahead=1.2)
+        self.assertAlmostEqual(snapped, 1.67, places=2)
+
+        # Continuous sustained motion without settling -> keep peak timestamp
+        cont_scores = np.array([20.0, 22.0, 25.0, 23.0, 21.0, 24.0], dtype=np.float32)
+        kept = vsf.snap_to_stable(2, cont_scores, times, fps=3.0, max_lookahead=1.2)
+        self.assertAlmostEqual(kept, 1.0, places=2)
+
+    def test_5_dedupe_sliding_window_and_safety_restore(self):
+        fdir = Path(self.tmp) / "frames"
+        fdir.mkdir(parents=True, exist_ok=True)
+        # Create A (dark), B (bright), A2 (dark again -> repeated), C (gray), D (checkered), E (gradient)
+        p_a1 = fdir / "f1.jpg"
+        p_b = fdir / "f2.jpg"
+        p_a2 = fdir / "f3.jpg"
+        p_c = fdir / "f4.jpg"
+        p_d = fdir / "f5.jpg"
+        Image.new("RGB", (64, 64), (10, 10, 10)).save(p_a1)
+        Image.new("RGB", (64, 64), (245, 245, 245)).save(p_b)
+        Image.new("RGB", (64, 64), (11, 11, 11)).save(p_a2)
+        Image.new("RGB", (64, 64), (120, 120, 120)).save(p_c)
+        arr = np.zeros((64, 64, 3), dtype=np.uint8)
+        arr[:32, :] = 220
+        Image.fromarray(arr).save(p_d)
+
+        frames = [(1.0, str(p_a1)), (2.0, str(p_b)), (3.0, str(p_a2)), (4.0, str(p_c)), (5.0, str(p_d))]
+        kept, skipped = vsf.dedupe_frames(frames, threshold=2.0, keep_at_least=4, window=6)
+        self.assertEqual([f[0] for f in kept], [1.0, 2.0, 4.0, 5.0])
+        self.assertEqual([f[0] for f in skipped], [3.0])
+        # Never deletes files from disk
+        self.assertTrue(p_a2.exists())
+
+        # Safety restore when keep_at_least would be violated
+        only_dups = [(1.0, str(p_a1)), (2.0, str(p_a2)), (3.0, str(p_a1)), (4.0, str(p_a2))]
+        kept2, skipped2 = vsf.dedupe_frames(only_dups, threshold=2.0, keep_at_least=4, window=6)
+        self.assertEqual(len(kept2), 4)
+        self.assertEqual(skipped2, [])
+
+    def test_6_build_contact_sheets_portrait_vs_landscape(self):
+        # Portrait frames (360x640): 4 frames -> 2x2 (900x1600)
+        pdir = Path(self.tmp) / "pframes"
+        pdir.mkdir(parents=True, exist_ok=True)
+        p_frames = []
+        for i in range(8):
+            fp = pdir / f"p{i}.jpg"
+            Image.new("RGB", (360, 640), (30 * i + 20, 80, 150)).save(fp)
+            p_frames.append((float(i + 1), str(fp)))
+
+        p_sheets4, p_meta4 = vsf.build_contact_sheets(p_frames[:4], Path(self.tmp) / "psheets4")
+        self.assertEqual(len(p_sheets4), 1)
+        self.assertEqual(p_meta4["orientation"], "portrait")
+        self.assertEqual((p_meta4["cols"], p_meta4["rows"]), (2, 2))
+        self.assertLess(p_meta4["cell"][0], p_meta4["cell"][1])
+        with Image.open(p_sheets4[0]) as sim:
+            self.assertEqual(sim.size, (900, 1600))
+
+        # Portrait 8 frames -> sheet 1 is 3x2 (1350x1600), trailing sheet 2 auto-shrinks to 2x1 (900x800)
+        p_sheets8, p_meta8 = vsf.build_contact_sheets(p_frames, Path(self.tmp) / "psheets8")
+        self.assertEqual(len(p_sheets8), 2)
+        self.assertEqual((p_meta8["cols"], p_meta8["rows"]), (3, 2))
+        with Image.open(p_sheets8[0]) as sim0, Image.open(p_sheets8[1]) as sim1:
+            self.assertEqual(sim0.size, (1350, 1600))
+            self.assertEqual(sim1.size, (900, 800))
+
+        # Landscape frames (640x360): 4 frames -> 2x2 (1920x1080)
+        ldir = Path(self.tmp) / "lframes"
+        ldir.mkdir(parents=True, exist_ok=True)
+        l_frames = []
+        for i in range(11):
+            fp = ldir / f"l{i}.jpg"
+            Image.new("RGB", (640, 360), (20 * i + 20, 120, 60)).save(fp)
+            l_frames.append((float(i + 1), str(fp)))
+
+        l_sheets4, l_meta4 = vsf.build_contact_sheets(l_frames[:4], Path(self.tmp) / "lsheets4")
+        self.assertEqual(len(l_sheets4), 1)
+        self.assertEqual(l_meta4["orientation"], "landscape")
+        self.assertEqual((l_meta4["cols"], l_meta4["rows"]), (2, 2))
+        self.assertGreater(l_meta4["cell"][0], l_meta4["cell"][1])
+        with Image.open(l_sheets4[0]) as sim:
+            self.assertEqual(sim.size, (1920, 1080))
+
+        # Landscape 11 frames -> sheet 1 is 3x3 (1920x1080), trailing sheet 2 auto-shrinks to 2x1 (1280x360)
+        l_sheets11, l_meta11 = vsf.build_contact_sheets(l_frames, Path(self.tmp) / "lsheets11")
+        self.assertEqual(len(l_sheets11), 2)
+        self.assertEqual((l_meta11["cols"], l_meta11["rows"]), (3, 3))
+        with Image.open(l_sheets11[0]) as sim0, Image.open(l_sheets11[1]) as sim1:
+            self.assertEqual(sim0.size, (1920, 1080))
+            self.assertEqual(sim1.size, (1280, 360))
+
+
+class TestEndToEndOfflinePipelines(VideoDigestTestBase):
+    def test_7_vsf_skip_failover_runtime_error_and_json_stdout(self):
+        vdir = self.out_dir / "BV1test123456_测试片"
+        (vdir / "frames").mkdir(parents=True, exist_ok=True)
+        f1 = vdir / "frames" / "f00001.00s.jpg"
+        f2 = vdir / "frames" / "f00002.00s.jpg"
+        Image.new("RGB", (320, 180), (10, 20, 30)).save(f1)
+        Image.new("RGB", (320, 180), (40, 50, 60)).save(f2)
+        bc.atomic_write(
+            vdir / "meta.json",
+            json.dumps({
+                "contact_sheets": [str(vdir / "sheets" / "sheet_01.jpg")],
+                "sheet_layout": {"orientation": "landscape", "cols": 1, "rows": 1, "cell": [960, 540]},
+                "frames": [
+                    {"t": 1.0, "file": str(f1), "representative": True},
+                    {"t": 2.0, "file": str(f2), "representative": False},
+                ],
+            }),
+        )
+        fake_prep = {
+            "bvid": "BV1test123456", "page": 1, "part": "", "total_pages": 1,
+            "cid": 111, "title": "测试片", "duration": 10.0, "duration_api": 10.0,
+            "duration_stream": 10.0, "width": 1920, "height": 1080, "fps": 0.0,
+            "low_url": "https://low1", "low_urls": ["https://low1", "https://low2"], "low_q": "640x360",
+            "high_url": "https://hi1", "high_urls": ["https://hi1", "https://hi2"], "high_q": "1920x1080",
+            "codec": "avc1",
+        }
+        buf_out = io.StringIO()
+        buf_err = io.StringIO()
+        with mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", "https://www.bilibili.com/video/BV1test123456",
+                 "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_out), \
+             contextlib.redirect_stderr(buf_err):
+            rc = vsf.main()
+        self.assertEqual(rc, 0)
+        parsed = json.loads(buf_out.getvalue().strip())
+        self.assertTrue(parsed["ok"])
+        self.assertTrue(parsed["skipped"])
+        self.assertEqual(parsed["frame_count"], 1)
+        self.assertEqual(parsed["sheet_layout"]["orientation"], "landscape")
+
+        # Missing file raises RuntimeError in process(), not SystemExit
+        with self.assertRaises(RuntimeError):
+            vsf.process(str(Path(self.tmp) / "missing.mp4"), self.out_dir)
+
+        # grab_frames CDN failover
+        grab_urls = []
+
+        def fake_run_grab(cmd, timeout=None):
+            url = cmd[cmd.index("-i") + 1]
+            grab_urls.append(url)
+            out_jpg = Path(cmd[-1])
+            if len(grab_urls) == 1:
+                out_jpg.write_bytes(b"")
+                raise subprocess.TimeoutExpired(cmd, timeout or 1)
+            out_jpg.write_bytes(b"JPEGOK")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch("video_scene_frames.run", side_effect=fake_run_grab), \
+             mock.patch("video_scene_frames.time.sleep"):
+            g = vsf.grab_frames(
+                [5.0], Path(self.tmp) / "gframes",
+                stream_url="https://hi1", backup_urls=["https://hi2"], retries=2, timeout=5, gap=0,
+            )
+        self.assertEqual(grab_urls, ["https://hi1", "https://hi2"])
+        self.assertEqual(len(g), 1)
+
+    def test_8_video_digest_anonymous_bili_nonbili_url_and_whisper(self):
+        # 8a. Anonymous Bilibili (?p=2) with single get_view call
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "missing_cred.json")
+        fake_view = {
+            "title": "合集教程", "cid": 100, "aid": 200, "duration": 100,
+            "desc": "分集简介", "owner": {"name": "UP主"},
+            "pages": [
+                {"page": 1, "cid": 101, "part": "第一集", "duration": 50},
+                {"page": 2, "cid": 102, "part": "第二集", "duration": 50},
+            ],
+        }
+        f_ok = self.out_dir / "BV1aa1234567_P2_合集教程" / "frames" / "f00001.00s.jpg"
+        f_ok.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB", (360, 640), (100, 120, 140)).save(f_ok)
+
+        def fake_vsf_proc(src, outroot, **kw):
+            self.assertEqual(kw.get("bili_view"), fake_view)
+            self.assertEqual(kw.get("name_override"), "BV1aa1234567_P2_合集教程")
+            return {
+                "name": kw["name_override"],
+                "points": [1.0],
+                "contact_sheets": [str(f_ok.parent.parent / "sheets" / "sheet_01.jpg")],
+                "sheet_layout": {"orientation": "portrait", "cols": 1, "rows": 1, "cell": [540, 960]},
+                "video_kind": "讲解/录屏",
+                "frames": [{"t": 1.0, "file": str(f_ok), "representative": True}],
+            }
+
+        buf = io.StringIO()
+        with mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=anon3"), \
+             mock.patch("bili_common.get_view_or_raise", return_value=fake_view) as m_view, \
+             mock.patch("bili_common.get_subtitles_full", return_value=("第二集内容。", "CC字幕", "zh", [(0.0, 2.0, "第二集内容。")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("video_scene_frames.process", side_effect=fake_vsf_proc), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://www.bilibili.com/video/BV1aa1234567?p=2",
+                 "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vd.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(m_view.call_count, 1)
+        res = json.loads(buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["anonymous_bili"])
+        self.assertEqual(res["name"], "BV1aa1234567_P2_合集教程")
+        md_txt = Path(res["index_md"]).read_text(encoding="utf-8")
+        self.assertIn("P2: 第二集", md_txt)
+        self.assertIn("1×1 竖屏", md_txt)
+
+        # 8b. Non-Bilibili URL uses real yt-dlp title + platform subtitles (never names dir "full")
+        yt_vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nReal YouTube Talk\n"
+        dl_mp4 = Path(self.tmp) / "fake_full.mp4"
+        dl_mp4.write_bytes(b"MP4DATA")
+
+        def fake_yt_sub(url, workdir, timeout=60):
+            return "Real YouTube Talk", "平台字幕", "en", [(1.0, 3.0, "Real YouTube Talk")]
+
+        def fake_vsf_yt(src, outroot, **kw):
+            name = kw["name_override"]
+            self.assertNotEqual(name, "full")
+            self.assertIn("yt123", name)
+            jf = outroot / name / "frames" / "f00001.50s.jpg"
+            jf.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 360), (20, 40, 60)).save(jf)
+            return {
+                "name": name,
+                "points": [1.5],
+                "contact_sheets": [],
+                "sheet_layout": {"orientation": "landscape", "cols": 1, "rows": 1, "cell": [960, 540]},
+                "video_kind": "讲解/录屏",
+                "frames": [{"t": 1.5, "file": str(jf), "representative": True}],
+            }
+
+        buf_yt = io.StringIO()
+        with mock.patch("video_scene_frames.ytdlp_meta", return_value={
+                 "id": "yt123", "title": "My Great Talk", "uploader": "Channel", "duration": 30.0, "description": "Desc",
+             }), \
+             mock.patch("video_digest.fetch_ytdlp_subtitles", side_effect=fake_yt_sub), \
+             mock.patch("video_scene_frames.fetch_url", return_value=dl_mp4), \
+             mock.patch("video_scene_frames.probe", return_value={"duration": 30.0}), \
+             mock.patch("video_scene_frames.process", side_effect=fake_vsf_yt), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://www.youtube.com/watch?v=yt123",
+                 "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_yt), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_yt = vd.main()
+        self.assertEqual(rc_yt, 0)
+        res_yt = json.loads(buf_yt.getvalue().strip())
+        self.assertEqual(res_yt["name"], "yt123_My Great Talk")
+        self.assertEqual(res_yt["subtitle_source"], "平台字幕")
+
+        # 8c. Local video with --whisper preserves timestamps & aligns frame cues
+        local_vid = Path(self.tmp) / "local_demo.mp4"
+        local_vid.write_bytes(b"LOCALMP4")
+        buf_loc = io.StringIO()
+
+        def fake_vsf_loc(src, outroot, **kw):
+            name = kw["name_override"]
+            jf = outroot / name / "frames" / "f00002.00s.jpg"
+            jf.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 360), (90, 90, 90)).save(jf)
+            return {
+                "name": name,
+                "points": [2.0],
+                "contact_sheets": [],
+                "sheet_layout": {"orientation": "landscape", "cols": 1, "rows": 1, "cell": [960, 540]},
+                "video_kind": "讲解/录屏",
+                "frames": [{"t": 2.0, "file": str(jf), "representative": True}],
+            }
+
+        with mock.patch("video_scene_frames.probe", return_value={"duration": 12.0}), \
+             mock.patch("bili_common.whisper_transcribe_file", return_value=(
+                 "本地视频语音测试", [(1.0, 3.0, "本地视频语音测试")], "zh", None
+             )), \
+             mock.patch("video_scene_frames.process", side_effect=fake_vsf_loc), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", str(local_vid), "-o", str(self.out_dir), "--whisper", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_loc), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_loc = vd.main()
+        self.assertEqual(rc_loc, 0)
+        res_loc = json.loads(buf_loc.getvalue().strip())
+        loc_md = Path(res_loc["index_md"]).read_text(encoding="utf-8")
+        self.assertIn("[00:01] 本地视频语音测试。", loc_md)
+        self.assertIn("「本地视频语音测试」", loc_md)
+
+
+class TestBiliLogin(VideoDigestTestBase):
+    def test_9_bili_login_check_start_poll_and_secret_safety(self):
+        cred_path = Path(self.tmp) / "cred" / "credential.json"
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(cred_path)
+
+        # 9a. --check --json when missing -> logged_in=False
+        buf_chk = io.StringIO()
+        with mock.patch.object(sys, "argv", ["bili_login.py", "--check", "--json"]), \
+             contextlib.redirect_stdout(buf_chk), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_chk = bl.main()
+        self.assertEqual(rc_chk, 0)
+        chk = json.loads(buf_chk.getvalue().strip())
+        self.assertTrue(chk["ok"])
+        self.assertFalse(chk["logged_in"])
+
+        # 9b. --start --json -> generates real PNG QR & returns qrcode_key
+        qr_file = Path(self.tmp) / "qr_test.png"
+
+        class FakeGenOpener:
+            def open(self, req, timeout=20):
+                payload = {
+                    "code": 0,
+                    "data": {
+                        "url": "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=key123456",
+                        "qrcode_key": "key123456",
+                    },
+                }
+
+                class Resp:
+                    def read(self_r):
+                        return json.dumps(payload).encode("utf-8")
+
+                    def __enter__(self_r):
+                        return self_r
+
+                    def __exit__(self_r, *args):
+                        return False
+
+                return Resp()
+
+        buf_start = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(None, FakeGenOpener())), \
+             mock.patch.object(sys, "argv", [
+                 "bili_login.py", "--start", "--qr-out", str(qr_file), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_start), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_start = bl.main()
+        self.assertEqual(rc_start, 0)
+        start_res = json.loads(buf_start.getvalue().strip())
+        self.assertTrue(start_res["ok"])
+        self.assertEqual(start_res["qrcode_key"], "key123456")
+        self.assertEqual(start_res["qr_path"], str(qr_file))
+        self.assertTrue(qr_file.exists() and qr_file.stat().st_size > 100)
+
+        # Pre-seed old credential file to verify .bak backup on overwrite
+        cred_path.parent.mkdir(parents=True, exist_ok=True)
+        cred_path.write_text(json.dumps({"sessdata": "OLD_SECRET_VAL"}), encoding="utf-8")
+
+        # 9c. --poll -> simulates 86101 waiting then 0 success with Set-Cookie + /nav verify
+        secret_sess = "FAKE_SESS_998877"
+        secret_jct = "FAKE_JCT_554433"
+        secret_rt = "FAKE_REFRESH_112233"
+
+        import http.cookiejar
+
+        real_jar = http.cookiejar.CookieJar()
+        poll_calls = {"n": 0}
+
+        class FakePollResp:
+            def __init__(self, body_dict, set_cookies=()):
+                self._raw = json.dumps(body_dict).encode("utf-8")
+                self._headers = email.message.Message()
+                for sc in set_cookies:
+                    self._headers.add_header("Set-Cookie", sc)
+
+            def info(self):
+                return self._headers
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakePollAndNavOpener:
+            def open(self, req, timeout=20):
+                url = req.full_url
+                if "qrcode/poll" in url:
+                    poll_calls["n"] += 1
+                    if poll_calls["n"] == 1:
+                        return FakePollResp({"code": 0, "data": {"code": 86101, "message": "未扫码"}})
+                    resp = FakePollResp(
+                        {"code": 0, "data": {"code": 0, "refresh_token": secret_rt}},
+                        set_cookies=[
+                            f"SESSDATA={secret_sess}; Path=/; Domain=.bilibili.com",
+                            f"bili_jct={secret_jct}; Path=/; Domain=.bilibili.com",
+                            "DedeUserID=42; Path=/; Domain=.bilibili.com",
+                        ],
+                    )
+                    real_jar.extract_cookies(resp, req)
+                    return resp
+                if "web-interface/nav" in url:
+                    return FakePollResp({"code": 0, "data": {"isLogin": True, "uname": "TestUser", "mid": 42}})
+                raise AssertionError(f"unexpected url: {url}")
+
+        buf_poll_out = io.StringIO()
+        buf_poll_err = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(real_jar, FakePollAndNavOpener())), \
+             mock.patch("bili_login.time.sleep"), \
+             mock.patch.object(sys, "argv", [
+                 "bili_login.py", "--poll", "key123456", "--qr-path", str(qr_file), "--wait", "30", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_poll_out), \
+             contextlib.redirect_stderr(buf_poll_err):
+            rc_poll = bl.main()
+        self.assertEqual(rc_poll, 0)
+        poll_res = json.loads(buf_poll_out.getvalue().strip())
+        self.assertTrue(poll_res["ok"])
+        self.assertTrue(poll_res["logged_in"])
+        self.assertEqual(poll_res["uname"], "TestUser")
+        self.assertEqual(poll_res["mid"], 42)
+        # Credential saved & old backed up
+        saved = json.loads(cred_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["sessdata"], secret_sess)
+        self.assertEqual(saved["bili_jct"], secret_jct)
+        self.assertEqual(saved["ac_time_value"], secret_rt)
+        bak_path = Path(str(cred_path) + ".bak")
+        self.assertTrue(bak_path.exists())
+        self.assertEqual(json.loads(bak_path.read_text(encoding="utf-8"))["sessdata"], "OLD_SECRET_VAL")
+        # QR PNG deleted after login
+        self.assertFalse(qr_file.exists())
+        # Security: NO secret values leaked to stdout or stderr
+        combined_logs = buf_poll_out.getvalue() + buf_poll_err.getvalue()
+        self.assertNotIn(secret_sess, combined_logs)
+        self.assertNotIn(secret_jct, combined_logs)
+        self.assertNotIn(secret_rt, combined_logs)
+
+        # 9d. --poll expired (86038) -> exits 2 and deletes QR PNG
+        exp_qr = Path(self.tmp) / "exp.png"
+        exp_qr.write_bytes(b"PNG")
+
+        class FakeExpOpener:
+            def open(self, req, timeout=20):
+                return FakePollResp({"code": 0, "data": {"code": 86038, "message": "二维码已失效"}})
+
+        buf_exp = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(http.cookiejar.CookieJar(), FakeExpOpener())), \
+             mock.patch.object(sys, "argv", [
+                 "bili_login.py", "--poll", "expired_key", "--qr-path", str(exp_qr), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_exp), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_exp = bl.main()
+        self.assertEqual(rc_exp, 2)
+        exp_res = json.loads(buf_exp.getvalue().strip())
+        self.assertEqual(exp_res["status"], "expired")
+        self.assertFalse(exp_qr.exists())
+
+
+class TestPreflightChecks(VideoDigestTestBase):
+    def test_10_ffmpeg_preflight_check_and_json_error(self):
+        # Missing ffmpeg -> actionable RuntimeError with OS install hint
+        with mock.patch("bili_common.shutil.which", return_value=None):
+            with self.assertRaises(RuntimeError) as ctx:
+                bc.require_ffmpeg(need_ffprobe=True)
+        msg = str(ctx.exception)
+        self.assertIn("ffmpeg", msg)
+        self.assertIn(bc.ffmpeg_install_hint(), msg)
+
+        # Present -> passes cleanly
+        with mock.patch("bili_common.shutil.which", side_effect=lambda b: f"/usr/bin/{b}"):
+            bc.require_ffmpeg(need_ffprobe=True)
+
+        # video_scene_frames.main() returns exit code 1 + clean JSON error when ffmpeg is missing
+        buf = io.StringIO()
+        with mock.patch("bili_common.shutil.which", return_value=None), \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", "dummy.mp4", "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vsf.main()
+        self.assertEqual(rc, 1)
+        err_obj = json.loads(buf.getvalue().strip())
+        self.assertFalse(err_obj["ok"])
+        self.assertIn("ffmpeg", err_obj["error"])
+
+        # video_digest.py <bili_url> --no-frames --json still works without ffmpeg
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "no_cred.json")
+        fake_view = {"title": "纯字幕测试", "cid": 101, "aid": 201, "duration": 30, "desc": "", "owner": {"name": "UP"}}
+        buf_sub = io.StringIO()
+        with mock.patch("bili_common.shutil.which", return_value=None), \
+             mock.patch("bili_common.ensure_anon_cookie", return_value=""), \
+             mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("只取字幕。", "CC字幕", "zh", [(0.0, 1.0, "只取字幕。")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://www.bilibili.com/video/BV1xx411c7mD",
+                 "-o", str(self.out_dir), "--no-frames", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_sub), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_sub = vd.main()
+        self.assertEqual(rc_sub, 0)
+        sub_obj = json.loads(buf_sub.getvalue().strip())
+        self.assertTrue(sub_obj["ok"])
+        self.assertEqual(sub_obj["frame_count"], 0)
+
+    def test_11_spot_check_at_timestamps_and_preserve_meta(self):
+        # 11a. parse_timestamps formats, dedupe/sort, and invalid rejection
+        self.assertEqual(vsf.parse_timestamps("165.5, 02:40, 02:40, 01:00:05"), [160.0, 165.5, 3605.0])
+        for bad in ("", "-5", "02:70", "01:60:00", "abc", "1:2:3:4"):
+            with self.assertRaises(ValueError):
+                vsf.parse_timestamps(bad)
+
+        # 11b. --at skips probe scan, grabs exact frames, preserves existing meta.json
+        vdir = self.out_dir / "BV1at1234567_点查测试"
+        vdir.mkdir(parents=True, exist_ok=True)
+        meta_file = vdir / "meta.json"
+        orig_meta = '{"keep": "original_meta"}'
+        meta_file.write_text(orig_meta, encoding="utf-8")
+
+        fake_prep = {
+            "bvid": "BV1at1234567", "page": 1, "part": "", "total_pages": 1,
+            "cid": 222, "title": "点查测试", "duration": 20.0, "duration_api": 20.0,
+            "duration_stream": 20.0, "width": 1920, "height": 1080, "fps": 0.0,
+            "low_url": "https://low1", "low_urls": ["https://low1"], "low_q": "640x360",
+            "high_url": "https://hi1", "high_urls": ["https://hi1"], "high_q": "1920x1080",
+            "codec": "avc1",
+        }
+
+        def fake_grab(points, outdir, **kw):
+            outdir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in points:
+                fp = outdir / f"f{t:08.2f}s.jpg"
+                fp.write_bytes(b"JPGAT")
+                out.append((t, str(fp)))
+            return out
+
+        buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
+             mock.patch("video_scene_frames.bili_download_probe", side_effect=AssertionError("should not download probe")), \
+             mock.patch("video_scene_frames.scan_scores", side_effect=AssertionError("should not scan scores")), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab), \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", "https://www.bilibili.com/video/BV1at1234567",
+                 "-o", str(self.out_dir), "--at", "00:01,00:02.5", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vsf.main()
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "at")
+        self.assertEqual(res["points"], [1.0, 2.5])
+        self.assertEqual(res["frame_count"], 2)
+        self.assertEqual(meta_file.read_text(encoding="utf-8"), orig_meta)
+
+
+class TestBiliEnhancements(VideoDigestTestBase):
+    def test_12_wbi_anon_buvid_chapters_summary_and_comments(self):
+        # 12a. extract_wbi_key & wbi_sign_params (deterministic w_rid & special char stripping)
+        img_u = "https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png"
+        sub_u = "https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"
+        mkey = bc.extract_wbi_key(img_u, sub_u)
+        self.assertEqual(len(mkey), 32)
+        qs = bc.wbi_sign_params({"bvid": "BV1xx", "foo": "a!b'c(d)*"}, mkey, wts=1700000000)
+        self.assertIn("wts=1700000000", qs)
+        self.assertIn("foo=abcd", qs)
+        self.assertIn("w_rid=", qs)
+        # Same inputs -> identical deterministic query string
+        self.assertEqual(
+            qs,
+            bc.wbi_sign_params({"bvid": "BV1xx", "foo": "a!b'c(d)*"}, mkey, wts=1700000000),
+        )
+
+        # 12b. ensure_anon_cookie fetches spi once & caches; leaves real cookie untouched
+        self.assertEqual(bc.ensure_anon_cookie("SESSDATA=real"), "SESSDATA=real")
+        orig_cache = bc._ANON_BUVID_CACHE
+        bc._ANON_BUVID_CACHE = None
+        try:
+            with mock.patch("bili_common.api", return_value={"code": 0, "data": {"b_3": "B3X", "b_4": "B4Y"}}) as m_spi:
+                ck1 = bc.ensure_anon_cookie("")
+                ck2 = bc.ensure_anon_cookie("")
+            self.assertEqual(ck1, "buvid3=B3X; buvid4=B4Y")
+            self.assertEqual(ck2, ck1)
+            self.assertEqual(m_spi.call_count, 1)
+        finally:
+            bc._ANON_BUVID_CACHE = orig_cache
+
+        # 12c. get_chapters, get_official_summary (valid & -504), and get_top_comments (pinned + hot dedupe)
+        with mock.patch("bili_common.wbi_api", return_value={
+            "code": 0,
+            "data": {"view_points": [
+                {"from": 45, "to": 90, "content": "实验验证"},
+                {"from": 10, "to": 45, "content": "问题引入"},
+            ]},
+        }):
+            chs = bc.get_chapters("BV1xx", 123)
+        self.assertEqual([c["title"] for c in chs], ["问题引入", "实验验证"])
+
+        with mock.patch("bili_common.wbi_api", return_value={
+            "code": 0,
+            "data": {"model_result": {
+                "summary": "官方总结一句话。",
+                "outline": [{"title": "第一章", "timestamp": 10, "part_outline": [{"timestamp": 12, "content": "要点A"}]}],
+            }},
+        }):
+            summ = bc.get_official_summary("BV1xx", 123, 999)
+        self.assertIsNotNone(summ)
+        self.assertEqual(summ["summary"], "官方总结一句话。")
+        self.assertEqual(summ["outline"][0]["points"][0]["content"], "要点A")
+
+        with mock.patch("bili_common.wbi_api", return_value={"code": -504}):
+            self.assertIsNone(bc.get_official_summary("BV1xx", 123, 999))
+
+        with mock.patch("bili_common.api", return_value={
+            "code": 0,
+            "data": {
+                "upper": {"top": {"rpid": 1, "like": 88, "member": {"uname": "UP"}, "content": {"message": "勘误：第2分钟写错了"}}},
+                "replies": [
+                    {"rpid": 1, "like": 88, "member": {"uname": "UP"}, "content": {"message": "勘误：第2分钟写错了"}},
+                    {"rpid": 2, "like": 250, "member": {"uname": "课代表"}, "content": {"message": "省流：核心结论三点"}},
+                ],
+            },
+        }):
+            cms = bc.get_top_comments(555, limit=5)
+        self.assertEqual(len(cms), 2)
+        self.assertTrue(cms[0]["pinned"])
+        self.assertFalse(cms[1]["pinned"])
+        self.assertEqual(cms[1]["author"], "课代表")
+
+        # 12d. pick_points must_include guarantees chapter anchors
+        times = np.linspace(0.5, 60.0, 120, dtype=np.float32)
+        scores = np.ones_like(times)
+        pts = vsf.pick_points(scores, times, max_frames=6, min_gap=8.0, duration=60.0, snap_stable=False, must_include=[12.5, 44.0])
+        self.assertIn(12.5, pts)
+        self.assertIn(44.0, pts)
+
+        # 12e. render_md renders chapters, official summary (with provenance warning), and comments
+        md = vd.render_md({
+            "kind": "bilibili",
+            "bvid": "BV1xx411c7mD",
+            "page": 1,
+            "title": "测试增强档案",
+            "author": "UP",
+            "duration": 100,
+            "sub_src": "CC字幕",
+            "lan": "zh",
+            "url": "https://www.bilibili.com/video/BV1xx411c7mD",
+            "desc": "简介",
+            "transcript": "正文",
+            "segments": [(0.0, 2.0, "正文")],
+            "chapters": chs,
+            "official_summary": summ,
+            "comments": cms,
+        }, [], [])
+        self.assertIn("## 视频章节", md)
+        self.assertIn("[00:10](https://www.bilibili.com/video/BV1xx411c7mD?t=10) 问题引入", md)
+        self.assertIn("## B站官方 AI 总结（平台生成，仅供参考）", md)
+        self.assertIn("官方总结一句话。", md)
+        self.assertIn("## 评论区精选（置顶 / 高赞）", md)
+        self.assertIn("[置顶] **UP**（👍 88）：勘误：第2分钟写错了", md)
+        self.assertIn("包含 B 站平台自动生成的官方 AI 总结", md)
+
+
+if __name__ == "__main__":
+    unittest.main()

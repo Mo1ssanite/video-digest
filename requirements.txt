@@ -1,0 +1,9 @@
+numpy>=1.24
+Pillow>=10.0
+qrcode>=7.4
+
+# Optional: non-Bilibili URL metadata, subtitles, and downloads (e.g. YouTube)
+# yt-dlp
+
+# Optional: local speech transcription when passing --whisper
+# faster-whisper

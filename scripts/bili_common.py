@@ -1,0 +1,1235 @@
+# -*- coding: utf-8 -*-
+"""
+Shared utilities for video-digest:
+- Bilibili API client (cooldown on -799, CDN backupUrl failover, cid verification)
+- Optional Bilibili credentials (env var or ~/.bilibili-cli/credential.json; anonymous fallback)
+- Multi-part (?p=N) Bilibili reference parsing
+- VTT/SRT subtitle parser (with rolling auto-caption deduplication)
+- Transcript formatting, frame normalization, atomic writes, file locks, archive verification
+- Optional faster-whisper transcription with timestamp preservation
+"""
+from datetime import datetime
+import hashlib
+import html
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import site
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+REFERER = "https://www.bilibili.com"
+
+# Bilibili DASH video quality IDs
+QN_360, QN_480, QN_720, QN_1080, QN_1080P60 = 16, 32, 64, 80, 116
+
+# Permanently unavailable video codes (deleted / private / restricted)
+PERMANENT_VIEW_CODES = {-404, 62002, 62004, 62012}
+
+_ANON_BUVID_CACHE = None
+_WBI_KEY_CACHE = {"key": "", "ts": 0.0}
+_WBI_MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+
+
+class BiliError(Exception):
+    """Unrecoverable error when fetching/preparing video data."""
+
+
+# ---------- Basics & Concurrency ----------
+
+def is_url(s):
+    return str(s).lower().startswith(("http://", "https://"))
+
+
+def is_bili(s):
+    return bool(re.search(r"bilibili\.com|b23\.tv", str(s), re.I))
+
+
+def jitter(lo=0.8, hi=2.0):
+    time.sleep(random.uniform(lo, hi))
+
+
+def ffmpeg_install_hint() -> str:
+    """Return a concise one-line install command for ffmpeg/ffprobe on the current OS."""
+    if os.name == "nt":
+        return "winget install Gyan.FFmpeg"
+    if sys.platform == "darwin":
+        return "brew install ffmpeg"
+    return "sudo apt install ffmpeg"
+
+
+def require_ffmpeg(need_ffprobe: bool = True) -> None:
+    """Ensure ffmpeg (and optionally ffprobe) are on PATH, or raise an actionable RuntimeError."""
+    missing = []
+    if not shutil.which("ffmpeg"):
+        missing.append("ffmpeg")
+    if need_ffprobe and not shutil.which("ffprobe"):
+        missing.append("ffprobe")
+    if missing:
+        hint = ffmpeg_install_hint()
+        extra = "（Windows 安装后如仍提示找不到，请新开一个终端窗口刷新 PATH）" if os.name == "nt" else ""
+        raise RuntimeError(
+            "未在系统 PATH 中找到 %s。请先安装：%s%s"
+            % (" / ".join(missing), hint, extra)
+        )
+
+
+class FileLock:
+    """Cross-process non-blocking single-instance file lock."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self._fd = None
+
+    def acquire(self) -> bool:
+        if self._fd is not None:
+            return True
+        parent = os.path.dirname(self.path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR)
+        try:
+            if msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            elif fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            return False
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.ftruncate(fd, 0)
+            os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        except OSError:
+            pass
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        fd = self._fd
+        self._fd = None
+        try:
+            if msvcrt is not None:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            elif fcntl is not None:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> bool:
+        return self.acquire()
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.release()
+        return False
+
+
+def append_log(log_path, msg, max_bytes=1024 * 1024):
+    """Append UTF-8 timestamped log line with 1MB single-file rotation."""
+    try:
+        log_path = str(log_path)
+        parent = os.path.dirname(log_path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        if os.path.exists(log_path) and os.path.getsize(log_path) > max_bytes:
+            try:
+                os.replace(log_path, log_path + ".1")
+            except OSError:
+                pass
+        line = "%s %s\n" % (datetime.now().strftime("[%Y-%m-%d %H:%M:%S]"), msg)
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+
+
+# ---------- Credentials ----------
+
+def default_cred_path() -> Path:
+    env_path = os.environ.get("BILIBILI_CRED_PATH", "").strip()
+    if env_path:
+        return Path(env_path).expanduser()
+    return Path.home() / ".bilibili-cli" / "credential.json"
+
+
+def _cookie_from_dict(c: dict) -> str:
+    return "; ".join(
+        f"{k}={v}"
+        for k, v in (
+            ("SESSDATA", c.get("sessdata", "")),
+            ("bili_jct", c.get("bili_jct", "")),
+            ("buvid3", c.get("buvid3", "")),
+            ("buvid4", c.get("buvid4", "")),
+            ("b_nut", c.get("b_nut", "")),
+        )
+        if v
+    )
+
+
+def load_cred(path=None):
+    """Load Bilibili credentials from BILIBILI_COOKIE env or credential JSON. Raises BiliError if missing."""
+    env_cookie = os.environ.get("BILIBILI_COOKIE", "").strip()
+    if env_cookie:
+        return {}, env_cookie
+    target = Path(path).expanduser() if path else default_cred_path()
+    if not target.exists():
+        raise BiliError(f"凭证文件不存在: {target}")
+    with open(target, encoding="utf-8") as f:
+        c = json.load(f)
+    return c, _cookie_from_dict(c)
+
+
+def load_cred_optional(path=None):
+    """Load Bilibili credentials if available; gracefully fall back to anonymous empty cookie."""
+    env_cookie = os.environ.get("BILIBILI_COOKIE", "").strip()
+    if env_cookie:
+        return {}, env_cookie
+    target = Path(path).expanduser() if path else default_cred_path()
+    if not target.exists():
+        return {}, ""
+    try:
+        with open(target, encoding="utf-8") as f:
+            c = json.load(f)
+        if not isinstance(c, dict):
+            return {}, ""
+        return c, _cookie_from_dict(c)
+    except Exception:
+        return {}, ""
+
+
+def ff_headers(cookie=""):
+    """CRLF-separated headers string for ffmpeg -headers (Referer required to avoid 403)."""
+    return (
+        f"Referer: {REFERER}/\r\n"
+        f"User-Agent: {UA}\r\n"
+        + (f"Cookie: {cookie}\r\n" if cookie else "")
+    )
+
+
+# ---------- HTTP API Client ----------
+
+def _cooldown_seconds(rate_limit_cooldown):
+    if isinstance(rate_limit_cooldown, (tuple, list)):
+        lo = float(rate_limit_cooldown[0]) if len(rate_limit_cooldown) >= 1 else 0.0
+        hi = float(rate_limit_cooldown[1]) if len(rate_limit_cooldown) >= 2 else lo
+    else:
+        lo = hi = float(rate_limit_cooldown or 0.0)
+    if hi <= 0:
+        return 0.0
+    return random.uniform(max(0.0, lo), max(lo, hi))
+
+
+def api(
+    url,
+    cookie="",
+    referer=REFERER + "/",
+    retries=2,
+    timeout=25,
+    rate_limit_cooldown=(90.0, 180.0),
+):
+    """GET JSON endpoint with retries, safe error decoding, and -799 cooldown."""
+    last = None
+    for i in range(retries + 1):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": UA,
+                "Referer": referer,
+                "Cookie": cookie,
+                "Accept": "application/json, text/plain, */*",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read().decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if isinstance(data, dict) and data.get("code") == -799:
+                if i < retries:
+                    wait_s = _cooldown_seconds(rate_limit_cooldown)
+                    if wait_s > 0:
+                        time.sleep(wait_s)
+                    last = data
+                    continue
+                return {**data, "_rate_limited": True}
+            return data
+        except urllib.error.HTTPError as e:
+            body = e.read().decode("utf-8", errors="replace")[:200]
+            last = {"_http": e.code, "body": body}
+            if e.code in (403, 404, 412):
+                return last
+        except Exception as e:
+            last = {"_err": str(e)[:200]}
+        if i < retries:
+            time.sleep(1.2 * (i + 1))
+    return last or {"_err": "unknown"}
+
+
+# ---------- Naming, Refs & Multi-part (?p=N) ----------
+
+def out_name(bvid, title, n=60, page=1):
+    """Deterministic sanitized output directory name with word-boundary truncation."""
+    raw = re.sub(r'[\\/:*?"<>|]', "_", (title or "")).strip()
+    if len(raw) > n:
+        cut = raw[:n]
+        for i in range(len(cut) - 1, max(0, len(cut) - 16), -1):
+            if cut[i] in "，。！？、；：）】」》（）)]-—_ 　":
+                cut = cut[:i]
+                break
+        raw = cut.rstrip()
+    prefix = str(bvid or "").strip()
+    if prefix and int(page or 1) > 1:
+        prefix = f"{prefix}_P{int(page)}"
+    name = ("%s_%s" % (prefix, raw)).strip("_")
+    return (name or "video").rstrip().rstrip(".")
+
+
+def already_processed(outdir, marker="index.md", min_bytes=512):
+    """Check if output directory already contains a valid marker file."""
+    p = os.path.join(str(outdir), marker)
+    try:
+        return os.path.exists(p) and os.path.getsize(p) >= min_bytes
+    except Exception:
+        return False
+
+
+def frames_done(outdir, min_files=1):
+    """Check if frames/ subdirectory already contains at least min_files images."""
+    d = str(outdir)
+    if not d.endswith("frames"):
+        d = os.path.join(d, "frames")
+    try:
+        n = len([
+            x for x in os.listdir(d)
+            if x.lower().endswith((".jpg", ".jpeg", ".png"))
+        ])
+        return n >= min_files
+    except Exception:
+        return False
+
+
+def normalize_frames(frames, representative_only=True):
+    """Normalize list[dict] or list[(t, file)] into standard dict list."""
+    out = []
+    for item in (frames or []):
+        if isinstance(item, dict):
+            rep = item.get("representative", True)
+            if representative_only and rep is False:
+                continue
+            f = item.get("file") or item.get("path")
+            if not f:
+                continue
+            try:
+                t = float(item.get("t") or 0.0)
+            except (TypeError, ValueError):
+                t = 0.0
+            out.append({"t": t, "file": str(f), "representative": bool(rep)})
+        elif isinstance(item, (tuple, list)) and len(item) >= 2:
+            t_raw, f = item[0], item[1]
+            if not f:
+                continue
+            try:
+                t = float(t_raw or 0.0)
+            except (TypeError, ValueError):
+                t = 0.0
+            out.append({"t": t, "file": str(f), "representative": True})
+    return out
+
+
+def parse_bili_ref(src):
+    """Extract (bvid, page) from a Bilibili URL or BV string; resolves b23.tv redirects."""
+    s = str(src or "").strip()
+    if "b23.tv" in s.lower():
+        try:
+            req = urllib.request.Request(s, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                s = r.geturl()
+        except Exception:
+            pass
+    m = re.search(r"(BV[0-9A-Za-z]{10})", s)
+    bvid = m.group(1) if m else None
+    page = 1
+    try:
+        parsed = urllib.parse.urlparse(s)
+        qs = urllib.parse.parse_qs(parsed.query)
+        raw_p = (qs.get("p") or [None])[0]
+        if raw_p is not None and int(raw_p) >= 1:
+            page = int(raw_p)
+    except Exception:
+        page = 1
+    return bvid, page
+
+
+def parse_bvid(src):
+    """Extract BV id from URL or string."""
+    return parse_bili_ref(src)[0]
+
+
+def pick_page_info(view, page=1):
+    """Select matching part metadata from Bilibili view['pages'] for ?p=N."""
+    req_page = max(1, int(page or 1))
+    pages = (view or {}).get("pages") or []
+    chosen = None
+    for p in pages:
+        if isinstance(p, dict) and p.get("page") == req_page:
+            chosen = p
+            break
+    if chosen is None and pages and req_page <= len(pages) and isinstance(pages[req_page - 1], dict):
+        chosen = pages[req_page - 1]
+    if chosen is not None:
+        return {
+            "page": int(chosen.get("page") or req_page),
+            "cid": chosen.get("cid") or (view or {}).get("cid"),
+            "part": (chosen.get("part") or "").strip(),
+            "duration": float(chosen.get("duration") or (view or {}).get("duration") or 0),
+            "total_pages": len(pages),
+        }
+    return {
+        "page": req_page if pages else 1,
+        "cid": (view or {}).get("cid"),
+        "part": "",
+        "duration": float((view or {}).get("duration") or 0),
+        "total_pages": len(pages) or 1,
+    }
+
+
+# ---------- Metadata ----------
+
+def get_view_detail(bvid, cookie="", rate_limit_cooldown=(90.0, 180.0)):
+    """Fetch video view metadata with structured permanent/transient error classification."""
+    d = api(
+        "https://api.bilibili.com/x/web-interface/view?bvid=%s" % bvid,
+        cookie,
+        rate_limit_cooldown=rate_limit_cooldown,
+    )
+    if isinstance(d, dict) and d.get("code") == 0 and d.get("data"):
+        return d["data"], {"code": 0, "reason": "", "permanent": False}
+
+    if not isinstance(d, dict):
+        return None, {"code": None, "reason": "invalid response", "permanent": False}
+
+    code = d.get("code") if d.get("code") is not None else d.get("_http")
+    reason = str(
+        d.get("message")
+        or d.get("_err")
+        or d.get("body")
+        or (f"HTTP {d.get('_http')}" if d.get("_http") else "unknown")
+    )[:200]
+    permanent = bool(code in PERMANENT_VIEW_CODES)
+    return None, {"code": code, "reason": reason, "permanent": permanent}
+
+
+def get_view(bvid, cookie=""):
+    data, _ = get_view_detail(bvid, cookie)
+    return data
+
+
+def get_view_or_raise(bvid, cookie=""):
+    v, detail = get_view_detail(bvid, cookie)
+    if not v:
+        raise BiliError(
+            "拿不到视频信息（%s）: %s" % (detail.get("reason") or "已失效或需要登录", bvid)
+        )
+    return v
+
+
+# ---------- DASH Streams ----------
+
+def stream_urls(stream_dict):
+    """Extract deduplicated [baseUrl, *backupUrl] list from a DASH stream item."""
+    if not isinstance(stream_dict, dict):
+        return []
+    raw = []
+    for key in ("baseUrl", "base_url"):
+        val = stream_dict.get(key)
+        if val:
+            raw.append(val)
+    for key in ("backupUrl", "backup_url"):
+        vals = stream_dict.get(key)
+        if isinstance(vals, list):
+            raw.extend(vals)
+    seen = set()
+    out = []
+    for u in raw:
+        s = str(u or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def playurl_dash(bvid, cid, cookie="", qn=1080):
+    params = {"bvid": bvid, "cid": cid, "qn": qn, "fnval": 4048, "fnver": 0, "fourk": 1}
+    d = wbi_api(
+        "https://api.bilibili.com/x/player/wbi/playurl",
+        params,
+        cookie=cookie,
+    )
+    if not isinstance(d, dict) or d.get("code") != 0:
+        d = api(
+            "https://api.bilibili.com/x/player/playurl"
+            "?bvid=%s&cid=%s&qn=%d&fnval=4048&fnver=0&fourk=1" % (bvid, cid, qn),
+            cookie,
+        )
+    if not isinstance(d, dict) or d.get("code") != 0:
+        return None
+    return (d.get("data") or {}).get("dash")
+
+
+def pick_streams(dash, cap_qn=QN_1080):
+    """Pick lowest-res probe stream and highest-res capture stream up to cap_qn."""
+    if not dash:
+        return None, None
+    vids = [x for x in (dash.get("video") or []) if stream_urls(x)]
+    if not vids:
+        return None, None
+
+    def area(x):
+        return int(x.get("width") or 0) * int(x.get("height") or 0)
+
+    low = min(vids, key=area)
+    cands = [x for x in vids if int(x.get("id") or 0) <= cap_qn] or vids
+    high = max(cands, key=area)
+    return low, high
+
+
+def audio_url(bvid, cid, cookie=""):
+    """Pick highest-bitrate audio URL (with backupUrl fallback)."""
+    dash = playurl_dash(bvid, cid, cookie, qn=0)
+    if not dash:
+        return None
+    al = [x for x in (dash.get("audio") or []) if stream_urls(x)]
+    if not al:
+        return None
+    best = max(al, key=lambda x: x.get("bandwidth", 0))
+    urls = stream_urls(best)
+    return urls[0] if urls else None
+
+
+# ---------- Subtitles (Bilibili + VTT/SRT) ----------
+
+def fetch_subtitle_segments(url, cookie=""):
+    """Fetch Bilibili JSON subtitle into [(from, to, content)]."""
+    if not url:
+        return []
+    if url.startswith("//"):
+        url = "https:" + url
+    d = api(url, cookie)
+    if not isinstance(d, dict) or "_err" in d or "_http" in d:
+        body = d.get("body") if isinstance(d, dict) else d
+    else:
+        body = d.get("body")
+    if not body:
+        body = d if isinstance(d, list) else []
+    segs = []
+    for seg in body:
+        if not isinstance(seg, dict):
+            continue
+        content = (seg.get("content") or "").strip()
+        if not content:
+            continue
+        try:
+            f = float(seg.get("from") or 0)
+            t = float(seg.get("to") or 0)
+        except (TypeError, ValueError):
+            f, t = 0.0, 0.0
+        segs.append((f, t, content))
+    return segs
+
+
+def fetch_subtitle_text(url, cookie=""):
+    segs = fetch_subtitle_segments(url, cookie)
+    return "".join(s[2] for s in segs), len(segs)
+
+
+def _parse_ts(ts_str: str) -> float:
+    """Parse HH:MM:SS.mmm or MM:SS.mmm (or comma decimal) into seconds."""
+    s = ts_str.strip().replace(",", ".")
+    parts = s.split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    return float(s)
+
+
+_TS_LINE_RE = re.compile(
+    r"^\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})"
+)
+_VTT_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def parse_vtt_srt(text: str):
+    """Parse WebVTT or SRT subtitle text into [(start, end, clean_text)], deduplicating rolling captions."""
+    if not text:
+        return []
+    lines = text.lstrip("\ufeff").splitlines()
+    raw_cues = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i].strip()
+        if not line or line.startswith(("WEBVTT", "Kind:", "Language:", "NOTE", "STYLE", "REGION")):
+            if line.startswith(("NOTE", "STYLE", "REGION")):
+                while i < n and lines[i].strip():
+                    i += 1
+            i += 1
+            continue
+        m = _TS_LINE_RE.match(line)
+        if not m:
+            # Possibly an SRT numeric cue index before timestamp line
+            if line.isdigit() and i + 1 < n and _TS_LINE_RE.match(lines[i + 1].strip()):
+                i += 1
+                m = _TS_LINE_RE.match(lines[i].strip())
+            else:
+                i += 1
+                continue
+        start = _parse_ts(m.group(1))
+        end = _parse_ts(m.group(2))
+        i += 1
+        cue_lines = []
+        while i < n and lines[i].strip():
+            cleaned = _VTT_TAG_RE.sub("", lines[i]).strip()
+            cleaned = html.unescape(cleaned)
+            if cleaned:
+                cue_lines.append(cleaned)
+            i += 1
+        cue_text = " ".join(cue_lines).strip()
+        cue_text = re.sub(r"\s+", " ", cue_text)
+        if cue_text:
+            raw_cues.append((start, end, cue_text))
+
+    # Deduplicate rolling auto-captions (compare against previous full cue text)
+    segs = []
+    prev_raw = ""
+    for f, t, content in raw_cues:
+        if not segs:
+            segs.append((f, t, content))
+            prev_raw = content
+            continue
+        pf, pt, prev_emit = segs[-1]
+        if content == prev_raw or content == prev_emit:
+            segs[-1] = (pf, max(pt, t), prev_emit)
+            continue
+        if prev_raw and content.startswith(prev_raw) and len(content) > len(prev_raw):
+            delta = content[len(prev_raw):].strip()
+            prev_raw = content
+            if delta:
+                segs.append((f, t, delta))
+            else:
+                segs[-1] = (pf, max(pt, t), prev_emit)
+            continue
+        segs.append((f, t, content))
+        prev_raw = content
+    return segs
+
+
+_PUNCT_ALL = "。！？!?；;…，,、：:."
+
+
+def _mmss(sec):
+    sec = int(sec or 0)
+    return "%02d:%02d" % (sec // 60, sec % 60)
+
+
+def _needs_space(prev_tail: str, cur_head: str) -> bool:
+    if not prev_tail or not cur_head:
+        return False
+    return prev_tail.isascii() and prev_tail.isalnum() and cur_head.isascii() and cur_head.isalnum()
+
+
+def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.0):
+    """Format timed subtitle segments into readable timestamped paragraphs without ML models."""
+    if not segs:
+        return ""
+    blocks = []
+    buf = []
+    buf_start = segs[0][0]
+    sent_chars = 0
+    para_chars_acc = 0
+    prev_end = segs[0][1]
+
+    def close_sentence(mark):
+        nonlocal sent_chars
+        if buf and buf[-1][-1:] and buf[-1][-1] not in _PUNCT_ALL:
+            buf.append(mark)
+        sent_chars = 0
+
+    def flush_para():
+        nonlocal buf, para_chars_acc
+        text = "".join(buf).strip()
+        if text:
+            blocks.append("[%s] %s" % (_mmss(buf_start), text))
+        buf, para_chars_acc = [], 0
+
+    for i, (f, t, c) in enumerate(segs):
+        gap = f - prev_end if i else 0.0
+        if i and (gap >= para_gap or para_chars_acc >= para_chars):
+            close_sentence("。")
+            flush_para()
+            buf_start = f
+        if buf and _needs_space(buf[-1][-1:], c[:1]):
+            buf.append(" ")
+        buf.append(c)
+        sent_chars += len(c)
+        para_chars_acc += len(c)
+        if sent_chars >= stop_at:
+            close_sentence("。")
+        elif sent_chars >= comma_at:
+            close_sentence("，")
+        prev_end = t
+    close_sentence("。")
+    flush_para()
+    return "\n\n".join(blocks)
+
+
+def atomic_write(path, text, encoding="utf-8"):
+    """PID-scoped temp file + fsync + os.replace; cleans up temp file on error."""
+    path = str(path)
+    parent = os.path.dirname(path)
+    if parent and not os.path.isdir(parent):
+        os.makedirs(parent, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding=encoding, newline="\n") as f:
+            f.write(text)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except (OSError, AttributeError):
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+_MD_STRUCT = (
+    ("标题", r"^#\s+\S"),
+    ("链接", r"^- (?:链接|来源)：\S"),
+    ("字幕段", r"^## 字幕全文"),
+)
+
+
+def md_is_shell(md):
+    m = re.search(r"## 字幕全文（(\d+) 字）", md)
+    if m and int(m.group(1)) >= 10:
+        return False
+    d = re.search(r"## 简介\s*\n+(.*?)(?=\n## |\Z)", md, re.S)
+    desc = d.group(1).strip() if d else ""
+    return desc in ("", "-", "（无简介）")
+
+
+def verify_archive(outdir, frames=None, segs=None, md_path=None, stats=None):
+    """Verify archive consistency: frame files exist and are non-empty, md frame count & sections match."""
+    problems = []
+    outdir = str(outdir)
+
+    if frames is not None:
+        fdir = os.path.join(outdir, "frames")
+        if not os.path.isdir(fdir):
+            if frames:
+                problems.append("帧目录不存在但清单里有 %d 张" % len(frames))
+        else:
+            missing = [f for _t, f in frames if not os.path.isfile(f)]
+            if missing:
+                problems.append(
+                    "清单里有 %d 张帧文件不存在: %s"
+                    % (len(missing), os.path.basename(missing[0]))
+                )
+            empty = [f for _t, f in frames if os.path.isfile(f) and os.path.getsize(f) == 0]
+            if empty:
+                problems.append("%d 张帧文件是 0 字节" % len(empty))
+
+    if md_path and os.path.isfile(md_path):
+        try:
+            with open(md_path, "r", encoding="utf-8") as f:
+                md = f.read()
+            if frames and ("## 画面帧（%d 张）" % len(frames)) not in md:
+                problems.append("md 里的帧数与实际不符（应为 %d）" % len(frames))
+            missing = [k for k, pat in _MD_STRUCT if not re.search(pat, md, re.M)]
+            if missing:
+                problems.append("md 结构不全（缺 %s），像是写坏了" % "、".join(missing))
+            elif stats is not None and md_is_shell(md):
+                stats["shell"] = stats.get("shell", 0) + 1
+        except Exception as e:
+            problems.append("md 读不了: %s" % e)
+
+    if segs:
+        total = sum(len(s[2]) for s in segs)
+        if total < 10 and stats is not None:
+            stats["thin_sub"] = stats.get("thin_sub", 0) + 1
+
+    return problems
+
+
+def material_notice(ai_note="", source_kind="bilibili"):
+    """Provenance notice separating raw material, mechanical processing, and AI inference."""
+    if source_kind == "bilibili":
+        raw_desc = (
+            "平台接口返回的标题、UP、时长、简介与字幕"
+            "（AI 字幕为平台自动转写，非人工校对）；原视频画面帧。"
+        )
+    elif source_kind == "url":
+        raw_desc = "视频站点返回的元数据与字幕（自动字幕未经人工校对）；原视频画面帧。"
+    else:
+        raw_desc = "本地视频元数据、音轨/字幕（如有）及原视频画面帧。"
+
+    lines = [
+        "## 材料说明",
+        "",
+        "- **原始材料**：%s" % raw_desc,
+        "- **加工内容**：字幕的分段与标点（按字数与停顿规则补入）；帧的时间选点、去重与联系表。",
+    ]
+    if ai_note:
+        lines.append("- **AI 推断**：%s——引用前请回查原片对应时间点。" % ai_note)
+    else:
+        lines.append("- **AI 推断**：无。本档案不含摘要或结论，只有原始材料和机械加工。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def bili_jump(url, seconds, page=1):
+    """Build clickable timestamp URL for Bilibili (with ?p=N when needed) or YouTube."""
+    if not url or not is_url(url):
+        return ""
+    sec = int(seconds)
+    lower = url.lower()
+    if "youtube.com" in lower or "youtu.be" in lower:
+        sep = "&" if "?" in url else "?"
+        return "%s%st=%ds" % (url, sep, sec)
+    if is_bili(url):
+        base = url
+        if int(page or 1) > 1 and not re.search(r"[?&]p=\d+", base):
+            sep0 = "&" if "?" in base else "?"
+            base = "%s%sp=%d" % (base, sep0, int(page))
+        sep = "&" if "?" in base else "?"
+        return "%s%st=%d" % (base, sep, sec)
+    return ""
+
+
+def line_at(segs, t, span=6.0, max_len=64):
+    """Extract subtitle snippet around timestamp t (+/- span seconds)."""
+    if not segs:
+        return ""
+    parts = [c for (f, _to, c) in segs if t - span <= f <= t + span]
+    if not parts:
+        return ""
+    sep = " " if all(p.isascii() for p in parts) else ""
+    text = sep.join(parts).strip()
+    if len(text) > max_len:
+        text = text[:max_len].rstrip() + "…"
+    return text
+
+
+def ensure_anon_cookie(cookie: str = "") -> str:
+    """Return user cookie if present, else fetch & cache anonymous buvid3/buvid4 via /spi."""
+    global _ANON_BUVID_CACHE
+    if cookie:
+        return cookie
+    if _ANON_BUVID_CACHE is not None:
+        return _ANON_BUVID_CACHE
+    try:
+        d = api("https://api.bilibili.com/x/frontend/finger/spi", retries=1, timeout=10)
+        if isinstance(d, dict) and d.get("code") == 0:
+            data = d.get("data") or {}
+            b3 = str(data.get("b_3") or "").strip()
+            b4 = str(data.get("b_4") or "").strip()
+            parts = []
+            if b3:
+                parts.append(f"buvid3={b3}")
+            if b4:
+                parts.append(f"buvid4={b4}")
+            ck = "; ".join(parts)
+            if ck:
+                _ANON_BUVID_CACHE = ck
+                return ck
+    except Exception:
+        pass
+    return ""
+
+
+def extract_wbi_key(img_url: str, sub_url: str) -> str:
+    """Derive 32-char WBI mixin key from img_url and sub_url."""
+    img_key = str(img_url or "").rsplit("/", 1)[-1].split(".")[0]
+    sub_key = str(sub_url or "").rsplit("/", 1)[-1].split(".")[0]
+    raw = img_key + sub_key
+    if not raw:
+        return ""
+    return "".join(raw[i] for i in _WBI_MIXIN_TAB if i < len(raw))[:32]
+
+
+def get_wbi_mixin_key(cookie: str = "") -> str:
+    """Fetch and cache (30m) WBI mixin key from /x/web-interface/nav."""
+    now = time.time()
+    if _WBI_KEY_CACHE["key"] and (now - float(_WBI_KEY_CACHE["ts"])) < 1800:
+        return _WBI_KEY_CACHE["key"]
+    try:
+        d = api("https://api.bilibili.com/x/web-interface/nav", cookie=cookie, retries=1, timeout=12)
+        if isinstance(d, dict):
+            wbi_img = (d.get("data") or {}).get("wbi_img") or {}
+            key = extract_wbi_key(wbi_img.get("img_url", ""), wbi_img.get("sub_url", ""))
+            if key:
+                _WBI_KEY_CACHE["key"] = key
+                _WBI_KEY_CACHE["ts"] = now
+                return key
+    except Exception:
+        pass
+    return ""
+
+
+def wbi_sign_params(params: dict, mixin_key: str, wts: int = None) -> str:
+    """Sign query params using Bilibili WBI algorithm (wts + filtered sorted md5 w_rid)."""
+    p = dict(params or {})
+    p["wts"] = int(time.time()) if wts is None else int(wts)
+    cleaned = {
+        k: "".join(ch for ch in str(v) if ch not in "!'()*")
+        for k, v in sorted(p.items())
+    }
+    query = urllib.parse.urlencode(cleaned)
+    w_rid = hashlib.md5((query + mixin_key).encode("utf-8")).hexdigest()
+    cleaned["w_rid"] = w_rid
+    return urllib.parse.urlencode(cleaned)
+
+
+def wbi_api(base_url: str, params: dict, cookie: str = "", retries=2, timeout=25):
+    """Call a WBI-protected Bilibili endpoint (falls back to unsigned query if mixin key unavailable)."""
+    key = get_wbi_mixin_key(cookie)
+    if key:
+        qs = wbi_sign_params(params, key)
+    else:
+        qs = urllib.parse.urlencode(sorted((params or {}).items()))
+    sep = "&" if "?" in base_url else "?"
+    return api(f"{base_url}{sep}{qs}", cookie=cookie, retries=retries, timeout=timeout)
+
+
+def get_chapters(bvid, cid, cookie=""):
+    """Fetch Bilibili view_points (video chapters). Returns sorted list of {from, to, title}."""
+    if not bvid or not cid:
+        return []
+    try:
+        d = wbi_api(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            {"bvid": bvid, "cid": cid},
+            cookie=cookie,
+            retries=1,
+            timeout=15,
+        )
+        if not isinstance(d, dict) or d.get("code") != 0:
+            return []
+        vps = (d.get("data") or {}).get("view_points") or []
+        out = []
+        for vp in vps:
+            if not isinstance(vp, dict):
+                continue
+            title = str(vp.get("content") or vp.get("title") or "").strip()
+            f = float(vp.get("from") or 0)
+            t = float(vp.get("to") or 0)
+            if title or t > f:
+                out.append({"from": f, "to": t, "title": title})
+        out.sort(key=lambda x: x["from"])
+        return out
+    except Exception:
+        return []
+
+
+def get_official_summary(bvid, cid, up_mid, cookie=""):
+    """Fetch Bilibili platform AI summary & outline if available; returns None on unavailability."""
+    if not bvid or not cid or not up_mid:
+        return None
+    try:
+        d = wbi_api(
+            "https://api.bilibili.com/x/web-interface/view/conclusion/get",
+            {"bvid": bvid, "cid": cid, "up_mid": up_mid},
+            cookie=cookie,
+            retries=0,
+            timeout=10,
+        )
+        if not isinstance(d, dict) or d.get("code") != 0:
+            return None
+        mr = (d.get("data") or {}).get("model_result") or {}
+        if not isinstance(mr, dict):
+            return None
+        summary = str(mr.get("summary") or "").strip()
+        outlines = []
+        for sec in (mr.get("outline") or []):
+            if not isinstance(sec, dict):
+                continue
+            pts = []
+            for p in (sec.get("part_outline") or []):
+                if not isinstance(p, dict):
+                    continue
+                content = str(p.get("content") or "").strip()
+                if content:
+                    pts.append({"timestamp": float(p.get("timestamp") or 0), "content": content})
+            title = str(sec.get("title") or "").strip()
+            if title or pts:
+                outlines.append({
+                    "title": title,
+                    "timestamp": float(sec.get("timestamp") or 0),
+                    "points": pts,
+                })
+        if not summary and not outlines:
+            return None
+        return {"summary": summary, "outline": outlines}
+    except Exception:
+        return None
+
+
+def get_top_comments(aid, cookie="", limit=5):
+    """Fetch pinned comment + top hot comments for errata, links, and TL;DRs."""
+    if not aid:
+        return []
+    try:
+        d = api(
+            f"https://api.bilibili.com/x/v2/reply?type=1&oid={aid}&sort=2&ps={int(limit)}",
+            cookie=cookie,
+            retries=1,
+            timeout=12,
+        )
+        if not isinstance(d, dict) or d.get("code") != 0:
+            return []
+        data = d.get("data") or {}
+        out = []
+        seen_ids = set()
+
+        def _add(item, pinned):
+            if not isinstance(item, dict):
+                return
+            rpid = item.get("rpid")
+            if rpid is not None:
+                if rpid in seen_ids:
+                    return
+                seen_ids.add(rpid)
+            raw_msg = str(((item.get("content") or {}).get("message")) or "")
+            text = re.sub(r"\s+", " ", raw_msg).strip()[:400]
+            if not text:
+                return
+            author = str(((item.get("member") or {}).get("uname")) or "").strip()
+            likes = int(item.get("like") or 0)
+            out.append({"author": author, "likes": likes, "pinned": pinned, "text": text})
+
+        top = (data.get("upper") or {}).get("top")
+        if top:
+            _add(top, True)
+        hot_count = 0
+        for r in (data.get("replies") or []):
+            before = len(out)
+            _add(r, False)
+            if len(out) > before:
+                hot_count += 1
+                if hot_count >= limit:
+                    break
+        return out
+    except Exception:
+        return []
+
+
+def _is_zh_lan(lan: str) -> bool:
+    s = str(lan or "").lower()
+    return s.startswith("zh") or s.startswith("ai-zh")
+
+
+def _is_en_lan(lan: str) -> bool:
+    s = str(lan or "").lower()
+    return s.startswith("en") or s.startswith("ai-en")
+
+
+def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None):
+    """Fetch Bilibili subtitles: CC > AI, zh > en, with strict cid match check and WBI fallback."""
+    if not cid:
+        return "", "无字幕", "", []
+    marker = str(cid)
+    for attempt in range(3):
+        for use_wbi in (False, True):
+            if use_wbi:
+                d = wbi_api(
+                    "https://api.bilibili.com/x/player/wbi/v2",
+                    {"bvid": bvid, "cid": cid},
+                    cookie=cookie,
+                )
+            else:
+                d = api(
+                    "https://api.bilibili.com/x/player/v2?bvid=%s&cid=%s" % (bvid, cid),
+                    cookie,
+                )
+            if not isinstance(d, dict) or d.get("code") != 0:
+                continue
+            subs = ((d.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+            if not subs:
+                continue
+            cc = [s for s in subs if not str(s.get("lan", "")).startswith("ai")]
+            ai = [s for s in subs if str(s.get("lan", "")).startswith("ai")]
+            for lang_pred in (_is_zh_lan, _is_en_lan):
+                for bucket, label in ((cc, "CC字幕"), (ai, "AI字幕")):
+                    for s in bucket:
+                        lan = s.get("lan", "")
+                        sub_url = s.get("subtitle_url") or ""
+                        if not sub_url or not lang_pred(lan):
+                            continue
+                        if marker not in sub_url:
+                            msg = "    [warn] 字幕 URL 与 cid 不符，丢弃重试（第 %d 次）" % (attempt + 1)
+                            if warn_fn:
+                                warn_fn(msg)
+                            else:
+                                print(msg, file=sys.stderr)
+                            continue
+                        segs = fetch_subtitle_segments(sub_url, cookie)
+                        text = "".join(x[2] for x in segs)
+                        if text:
+                            return text, label, lan, segs
+                        jitter(0.4, 1.0)
+        jitter(1.0, 2.0)
+    return "", "无字幕", "", []
+
+
+def get_subtitles(bvid, cid, aid=None, cookie=""):
+    text, label, lan, _segs = get_subtitles_full(bvid, cid, aid, cookie)
+    return text, label, lan
+
+
+# ---------- Optional Whisper Transcription ----------
+
+def prepare_cuda_dll():
+    """Add NVIDIA cuBLAS / cudart DLL directories from active Python environment to PATH."""
+    candidates = [os.path.join(sys.prefix, "Lib", "site-packages", "nvidia")]
+    try:
+        for sp in site.getsitepackages():
+            candidates.append(os.path.join(sp, "nvidia"))
+    except Exception:
+        pass
+    seen = set()
+    for base in candidates:
+        if not base or base in seen or not os.path.isdir(base):
+            continue
+        seen.add(base)
+        for sub in ("cublas", "cuda_runtime", "cuda_nvrtc"):
+            d = os.path.join(base, sub, "bin")
+            if os.path.isdir(d) and d not in os.environ.get("PATH", ""):
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+    os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
+
+
+def whisper_transcribe_file(
+    media_path,
+    duration=0,
+    model_size="base",
+    language=None,
+    log_fn=None,
+):
+    """Run optional faster-whisper on any audio/video file, preserving (start, end, text) segments."""
+    def _log(msg):
+        if log_fn:
+            log_fn(msg)
+        else:
+            print(msg, file=sys.stderr)
+
+    if not os.path.isfile(str(media_path)):
+        return None, [], "", "媒体文件不存在"
+    prepare_cuda_dll()
+    try:
+        from faster_whisper import WhisperModel
+    except ImportError:
+        return None, [], "", "未安装 faster-whisper（可选依赖，请先 pip install faster-whisper）"
+
+    try:
+        _log("    [Whisper] 正在转录（%s 秒，模型 %s）..." % (int(duration or 0), model_size))
+        try:
+            model = WhisperModel(model_size, device="cuda", compute_type="float16")
+        except Exception as e:
+            _log("    [Whisper] CUDA 不可用，回退 CPU: %s" % str(e)[:80])
+            model = WhisperModel(model_size, device="cpu", compute_type="int8")
+
+        t0 = time.time()
+        kw = {"beam_size": 3}
+        if language:
+            kw["language"] = language
+        raw_segs, info = model.transcribe(str(media_path), **kw)
+        segs = []
+        for s in raw_segs:
+            txt = (s.text or "").strip()
+            if txt:
+                segs.append((float(s.start), float(s.end), txt))
+        del model
+        detected_lan = getattr(info, "language", "") or (language or "")
+        _log("    [Whisper] 转录耗时 %.1fs | 语种 %s | %d 段" % (time.time() - t0, detected_lan, len(segs)))
+        full_text = "".join(x[2] for x in segs) if segs else ""
+        if not full_text or len(full_text) < 4:
+            return None, [], detected_lan, "转录结果为空"
+        return full_text, segs, detected_lan, None
+    except Exception as e:
+        return None, [], "", "异常: %s" % str(e)[:150]
+
+
+def whisper_transcribe(
+    bvid,
+    cid,
+    duration=0,
+    cookie="",
+    model_size="base",
+    language=None,
+    log_fn=None,
+):
+    """Download Bilibili audio stream and transcribe with faster-whisper, preserving timestamps."""
+    url = audio_url(bvid, cid, cookie)
+    if not url:
+        return None, [], "", "拿不到音频流"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = os.path.join(tmp, "a.m4a")
+            r = subprocess.run(
+                ["ffmpeg", "-v", "error", "-y", "-headers", ff_headers(cookie), "-i", url, "-c", "copy", audio],
+                capture_output=True,
+                timeout=180,
+            )
+            if not os.path.exists(audio) or os.path.getsize(audio) < 10240:
+                return None, [], "", "音频下载失败: %s" % (r.stderr or b"")[:120]
+            return whisper_transcribe_file(
+                audio,
+                duration=duration,
+                model_size=model_size,
+                language=language,
+                log_fn=log_fn,
+            )
+    except Exception as e:
+        return None, [], "", "异常: %s" % str(e)[:150]

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+video-digest-out/
+*.log
+*.log.*
+*.tmp.*
+.env
+credential.json
+.DS_Store
+Thumbs.db

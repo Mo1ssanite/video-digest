@@ -1,0 +1,110 @@
+---
+name: video-digest
+description: |
+  让 AI Agent 真正「看懂」视频：提取元数据 + 平台字幕 + 关键画面帧与自适应横竖屏联系表，输出结构化 Markdown 档案与 JSON 路径清单。
+  支持 B 站（含 ?p=N 分集，360p 探路 + 1080p 按需 Range 取帧，不下整段）、本地视频、以及其他视频站点（需 yt-dlp）。
+  默认免转录、免登录即可运行公开视频：优先读平台字幕与画面内嵌硬字幕。
+  Triggers: 看这条视频, 看视频, 视频档案, 这条视频讲了什么, 视频总结, 抽帧, 画面帧,
+  视频截图, 关键帧, 联系表, 字幕提取, video digest, analyze video, watch video
+---
+
+# Video Digest
+
+把一条视频变成 AI Agent 可直接阅读与视觉检查的本地档案：**平台字幕 + 原尺寸画面帧 + 拼图联系表 + `index.md`**。
+
+音频/字幕看不到 PPT、代码界面、参数面板、穿搭与镜头语言；只做纯抽帧或只做纯转录又容易丢上下文。本技能用低码率探路流找变化时刻，再按需截取高清关键帧并拼成带时间戳的联系表，让多模态 Agent 用极少读图次数看清整条片子。
+
+## 1. 先选入口
+
+| 需求类型 | 命令入口 | 说明 |
+|---|---|---|
+| **只看画面**（穿搭、舞蹈、动作、镜头构图、UI 操作录屏） | `python scripts/video_scene_frames.py <src> --json` | 不取字幕，直接分块差分抽帧 + 拼联系表 |
+| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md` |
+| **只要字幕不要图** | `python scripts/video_digest.py <src> --no-frames --json` | 只拉平台字幕并整理成带 `[mm:ss]` 分段的 `index.md` |
+| **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --json` | 跳过全片探路，直接截取指定 1～2 秒的 1080p 原帧 |
+
+判断原则：**如果把视频静音播放，我还需要看画面吗？**
+- 只需要看画面 → `video_scene_frames.py`
+- 既看画面又看讲解 → `video_digest.py`
+
+> **轻量免转录原则**：默认只获取平台字幕（B 站 CC/AI 字幕，或 `yt-dlp` 拉取站点字幕）；无字幕时，Agent 可以直接通过联系表和画面帧读取屏幕内嵌字幕与图文信息。仅当用户明确要求语音转文字、且本机已安装 `faster-whisper` 时，才追加 `--whisper`。
+
+## 2. Agent 标准工作流
+
+> **首次运行前自检**：本技能依赖 `ffmpeg` / `ffprobe`。如果执行脚本时报错提示缺少 `ffmpeg`（普通用户的电脑默认通常未预装），先征得用户同意，再按系统代跑一行安装命令（Windows 装完后如提示找不到，开新终端窗口刷新 `PATH` 即可）：
+> - Windows：`winget install Gyan.FFmpeg`
+> - macOS：`brew install ffmpeg`
+> - Linux：`sudo apt install ffmpeg`
+
+1. **运行脚本并加 `--json`**（相对本 Skill 目录执行）：
+   ```bash
+   python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx" --json
+   ```
+   多 P 视频直接带 `?p=N`：
+   ```bash
+   python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx?p=2" --json
+   ```
+   本地视频或其它平台链接：
+   ```bash
+   python scripts/video_digest.py "/path/to/video.mp4" --json
+   ```
+   可用 `-o <输出根目录>` 或环境变量 `VIDEO_DIGEST_OUT` 指定输出位置（默认 `./video-digest-out`）。
+
+2. **解析 stdout JSON**：
+   脚本会把所有人类进度日志打印到 `stderr`，`stdout` 只输出一行干净的 JSON，包含：
+   - `index_md`：完整档案路径
+   - `contact_sheets`：联系表图片路径列表（自动识别横屏 / 竖屏；默认限制横屏最高 `3×3` ≤ `1920×1080`、竖屏最高 `3×2` ≤ `1350×1600`，尾页自动收紧且带大号 `mm:ss.s` 时间戳，对 Flash 档位视觉模型同样清晰）
+   - `sheet_layout`：联系表布局（`orientation` / `cols` / `rows`）
+   - `frame_count`、`subtitle_source`、`subtitle_chars`
+
+3. **先读联系表，再按需回读高清原帧**：
+   - 先用读图工具读取 `contact_sheets` 中的拼图，快速浏览全片视觉节奏，并记住需要看清小字的格子的时间戳。
+   - 再去 `frames/` 目录读取对应时间戳的原尺寸图片（如 `f00157.67s.jpg`），避免把几十张大图一次性塞进上下文。
+   - 配合读取 `index_md` 获取分段字幕、简介、视频章节目录、评论区精选（置顶/高赞常含课代表总结与勘误）、B 站官方 AI 总结（已单独标注来源，引用前需核对原片）以及带时间戳的帧上下文。
+   - **怀疑 AI 字幕有错字或某公式没落到主帧上**：按 `index.md` 里的 `[mm:ss]` 直接用 `--at` 定点补抽那 1～2 帧原图核对（约 2 秒完成，不重扫全片）：
+     ```bash
+     python scripts/video_scene_frames.py <src> --at 02:40,02:45 --json
+     ```
+
+4. **多条 B 站视频必须串行处理**：
+   B 站 CDN 对同一 IP 的并发 Range seek 敏感，并发容易触发限流或变慢。需要看多条视频时，逐条串行调用。
+
+## 3. 输出结构
+
+```text
+<out_dir>/<视频目录>/
+├── index.md         # 元数据 + 材料分级说明 + 分段字幕 + 带时间戳与字幕对齐的帧清单
+├── meta.json        # 完整参数、点位、联系表布局、代表帧与被去重帧记录
+├── frames/          # 原尺寸关键帧 JPEG（按时间戳命名，如 f00015.33s.jpg）
+└── sheets/          # 自适应横竖屏网格联系表（sheet_01.jpg ...）
+```
+
+## 4. B 站扫码登录（可选，获取 1080p 与 AI 字幕）
+
+公开 B 站视频无需登录即可抽帧；但 B 站的 AI 字幕和更高清流通常需要登录。当遇到 `anonymous_bili: true` 且无字幕、或用户希望登录 B 站时，**绝不要让用户把 `SESSDATA` / Cookie 粘贴进聊天框**，而是走官方扫码登录把凭证直接落盘到本地：
+
+1. **检查登录状态**：
+   ```bash
+   python scripts/bili_login.py --check --json
+   ```
+2. **生成二维码图片（非阻塞，立即返回）**：
+   ```bash
+   python scripts/bili_login.py --start --json
+   ```
+   把返回的 `qr_path` 二维码图片展示给用户（或让用户打开查看），请用户用 B 站手机 App 扫码并确认。
+3. **轮询完成登录并落盘**：
+   ```bash
+   python scripts/bili_login.py --poll <qrcode_key> --qr-path <qr_path> --json
+   ```
+   登录成功后脚本会把凭证写入 `~/.bilibili-cli/credential.json`（不向终端或模型回显任何 Cookie 密钥），并自动清理临时二维码图片。
+
+## 5. 关键机制说明
+
+- **稳态帧对齐**：针对翻页动画、淡入淡出和转场模糊，检测到变化峰值后自动向前寻找回落稳定的清晰帧（可用 `--no-snap` 关闭）。
+- **只标记，不删文件**：滑动窗口去重（压制口播里 A→B→A 反复切回的重复镜头）只将重复帧记为 `representative: false`，原始截图全部保留在 `frames/` 供回查。
+- **匿名可用**：未登录时默认匿名请求公开视频，也可通过环境变量 `BILIBILI_COOKIE` 或 `BILIBILI_CRED_PATH` 指定凭证。
+
+## 6. 材料分级与能力边界
+
+- **材料分级**：`index.md` 严格区分「原始材料（平台元数据/字幕/画面帧）」、「机械加工（分段/选点/联系表）」与「AI 推断」，向用户转述视频观点或画面细节时应回查对应时间点证据。
+- **能力边界**：探路流基于低分辨率分块差分，能稳定捕捉翻页、切换界面、圈画重点、动作变化与镜头切换；**无法捕捉** 1080p 画面上只改动一两个汉字的静止画面微调（那类场景需要专用 OCR）。
