@@ -52,7 +52,7 @@ description: |
    python scripts/video_digest.py "https://v.douyin.com/Example123/" --json
    python scripts/video_digest.py "/path/to/video.mp4" --json
    ```
-   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频/图文链接；1 分钟以内短视频会自动收紧默认抽帧最小间隔，避免漏帧。
+   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频/图文链接；60 秒以内短视频（B 站 / 抖音 / 本地通用）会自动收紧帧间隔并将默认帧预算封顶在 8～18 帧（可用 `--max-frames` 覆盖），抖音小体积视频还会自动合并直拉免去逐帧 seek 延迟。
    可用 `-o <输出根目录>` 或环境变量 `VIDEO_DIGEST_OUT` 指定输出位置（默认 `./video-digest-out`）。
 
 2. **解析 stdout JSON**：

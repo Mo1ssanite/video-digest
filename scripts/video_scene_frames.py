@@ -289,6 +289,21 @@ def effective_min_gap(duration: float, min_gap=None, max_frames: int = 60) -> fl
     return max(floor, min(cap, span_cap))
 
 
+def effective_max_frames(duration: float, max_frames=None, default_max: int = 60) -> int:
+    """Compute effective frame budget, capping short videos (<60s) unless explicitly specified."""
+    if max_frames is not None:
+        return max(2, int(max_frames))
+    dur = max(0.0, float(duration or 0.0))
+    dmax = max(2, int(default_max or 60))
+    if dur <= 15.0:
+        return min(dmax, 8)
+    if dur <= 30.0:
+        return min(dmax, 12)
+    if dur <= 60.0:
+        return min(dmax, 18)
+    return dmax
+
+
 # ---------- Non-Bilibili URL Support (optional yt-dlp) ----------
 
 def ytdlp_meta(url, timeout=45) -> dict:
@@ -751,7 +766,7 @@ def detect_bottom_hard_subs_from_arrays(frames_rgb, is_portrait: bool = False) -
         return {"detected": False, "samples": 0}
 
     if is_portrait:
-        y0_r, y1_r, x0_r, x1_r = 0.72, 0.92, 0.08, 0.92
+        y0_r, y1_r, x0_r, x1_r = 0.64, 0.88, 0.08, 0.92
     else:
         y0_r, y1_r, x0_r, x1_r = 0.78, 0.96, 0.12, 0.88
 
@@ -984,8 +999,8 @@ def build_subtitle_strip_sheets(
         nw, nh = 640, 360
 
     if is_portrait:
-        cy = int(nh * 0.71)
-        ch = max(16, int(nh * 0.22) // 2 * 2)
+        cy = int(nh * 0.65)
+        ch = max(16, int(nh * 0.23) // 2 * 2)
     else:
         cy = int(nh * 0.78)
         ch = max(16, int(nh * 0.20) // 2 * 2)
@@ -1048,7 +1063,8 @@ def build_subtitle_strip_sheets(
 def process(
     src,
     outroot,
-    max_frames=60,
+    max_frames=None,
+    default_max_frames=60,
     min_gap=None,
     pct=90.0,
     sample_fps=3.0,
@@ -1173,11 +1189,18 @@ def process(
                     "hard_sub_detection": prev_det, "media_kind": "video", "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_"))
-            log(f"      下探路流（{dy['low_q']} 整段）...")
-            t0 = time.time()
-            probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4")
-            size_mb = probe_file.stat().st_size / 1024 / 1024
-            log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+            if dy.get("prefer_single_high"):
+                log(f"      探路+取帧合并直拉（{dy['high_q']}，免逐帧 seek）...")
+                t0 = time.time()
+                probe_file = douyin_download_probe(dy.get("high_urls") or dy["high_url"], tmpdir / "probe.mp4")
+                size_mb = probe_file.stat().st_size / 1024 / 1024
+                log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+            else:
+                log(f"      下探路流（{dy['low_q']} 整段）...")
+                t0 = time.time()
+                probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4")
+                size_mb = probe_file.stat().st_size / 1024 / 1024
+                log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
 
         elif is_bili(src):
             bc.require_ffmpeg(need_ffprobe=True)
@@ -1285,7 +1308,7 @@ def process(
         kind = "实拍/剪辑" if avg_area >= 0.25 else "讲解/录屏"
         cover_ratio = 0.5 if kind == "实拍/剪辑" else 0.4
         dedupe_thr = 1.5
-        eff_max = max_frames
+        eff_max = effective_max_frames(meta["duration"], max_frames=max_frames, default_max=default_max_frames)
         eff_gap = effective_min_gap(meta["duration"], min_gap=min_gap, max_frames=eff_max)
         log(f"      类型：{kind}（整幅变化占比 {avg_area:.0%}）"
             f" → 预算 {eff_max} 帧，覆盖比 {cover_ratio:.0%}，最小间隔 {eff_gap:.1f}s")
@@ -1337,8 +1360,8 @@ def process(
             )
             log(f"      用时 {time.time() - t0:.1f}s")
         elif dy:
-            if dy.get("same_stream"):
-                log(f"[4/4] 探路流与最高画质同源（{dy['high_q']}），直接本地截帧（零额外流量）...")
+            if dy.get("same_stream") or dy.get("prefer_single_high"):
+                log(f"[4/4] 直接从本地已拉取的高清流截帧（{dy['high_q']}，零额外流量）...")
                 t0 = time.time()
                 frames = grab_frames(points, outdir / "frames", src_path=probe_file)
             else:
@@ -1977,7 +2000,7 @@ def main():
     ap = argparse.ArgumentParser(description="视频关键帧提取（分块变化检测 + 稳态选点 + 自动横竖屏联系表）")
     ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find）")
     ap.add_argument("-o", "--out", default=str(DEFAULT_OUT), help="输出根目录")
-    ap.add_argument("--max-frames", type=int, default=60)
+    ap.add_argument("--max-frames", type=int, default=None, help="最大关键帧预算（默认按片长自适应：短片 8~18 帧、长片 60 帧）")
     ap.add_argument("--min-gap", type=float, default=None, help="最小帧间隔秒数（默认按片长自适应：长片 8s、短片 1.5~3s）")
     ap.add_argument("--pct", type=float, default=90.0)
     ap.add_argument("--fps", type=float, default=3.0, help="探路采样帧率")

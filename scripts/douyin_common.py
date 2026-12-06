@@ -7,6 +7,7 @@ Uses only Python stdlib + existing Pillow dependency (zero extra dependencies):
 - Parses video metadata, chapters, interaction stats, and multi-image note URLs
 - Probes MP4 tkhd/stsd headers via 64KB HTTP Range requests to pair low-res probe + 1080p capture
 """
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json
 from pathlib import Path
@@ -423,10 +424,15 @@ def _probe_stream_url(url: str, label: str, timeout: int = 10):
         return None
 
 
-def probe_douyin_streams(parsed: dict, timeout: int = 10) -> dict:
+SINGLE_HIGH_MAX_BYTES = 12 * 1024 * 1024
+CLOSE_SIZE_MAX_BYTES = 20 * 1024 * 1024
+CLOSE_SIZE_RATIO = 1.4
+
+
+def probe_douyin_streams(parsed: dict, timeout: int = 6) -> dict:
     """
-    Probe Douyin play ratios (540p, 720p, 1080p; fallback to play_addr or default)
-    and pair lowest-size probe stream with <=1080p capture stream.
+    Concurrently probe primary 540p + 1080p Douyin ratios (falling back to 720p / play_addr / default
+    only when needed) and decide whether single-stream high capture beats probe+seek.
     """
     uri = (parsed or {}).get("video_uri") or ""
     fb_urls = list((parsed or {}).get("fallback_play_urls") or [])
@@ -447,9 +453,23 @@ def probe_douyin_streams(parsed: dict, timeout: int = 10) -> dict:
         candidates.append(info)
 
     if uri:
-        for ratio in ("540p", "720p", "1080p"):
-            purl = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio={ratio}&line=0"
-            _add_candidate(_probe_stream_url(purl, ratio, timeout=timeout))
+        primary_ratios = ("540p", "1080p")
+        primary_urls = [
+            (r, f"https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio={r}&line=0")
+            for r in primary_ratios
+        ]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futs = [pool.submit(_probe_stream_url, purl, ratio, timeout) for ratio, purl in primary_urls]
+            for fut in futs:
+                try:
+                    _add_candidate(fut.result())
+                except Exception:
+                    pass
+
+        # Fallback to 720p only if 540p+1080p didn't yield both tiers
+        if len(candidates) < 2 and not any(c.get("ratio") == "1080p" for c in candidates):
+            purl_720 = f"https://aweme.snssdk.com/aweme/v1/play/?video_id={uri}&ratio=720p&line=0"
+            _add_candidate(_probe_stream_url(purl_720, "720p", timeout=timeout))
 
     if not candidates and fb_urls:
         for idx, fb_u in enumerate(fb_urls):
@@ -472,7 +492,6 @@ def probe_douyin_streams(parsed: dict, timeout: int = 10) -> dict:
 
     low = min(candidates, key=lambda c: (c.get("filesize") or float("inf"), _area(c)))
 
-    # Pick capture stream up to 1080p short edge; if headers lacked tkhd dims, prefer ratio=1080p / largest size
     le_1080 = [c for c in candidates if _short_edge(c) <= 1080]
     high_pool = le_1080 or candidates
     high = max(
@@ -505,9 +524,19 @@ def probe_douyin_streams(parsed: dict, timeout: int = 10) -> dict:
     hh = int(high.get("height") or src_h or 0)
     lw = int(low.get("width") or 0)
     lh = int(low.get("height") or 0)
+    sz_low = low.get("filesize")
+    sz_high = high.get("filesize")
     same_stream = bool(
-        (low.get("filesize") and high.get("filesize") and low["filesize"] == high["filesize"])
+        (sz_low and sz_high and sz_low == sz_high)
         or (low.get("final_url") and high.get("final_url") and low["final_url"] == high["final_url"])
+    )
+    prefer_single_high = bool(
+        same_stream
+        or (sz_high and 0 < sz_high <= SINGLE_HIGH_MAX_BYTES)
+        or (
+            sz_high and sz_low and 0 < sz_high <= CLOSE_SIZE_MAX_BYTES
+            and sz_high <= sz_low * CLOSE_SIZE_RATIO
+        )
     )
 
     return {
@@ -527,8 +556,9 @@ def probe_douyin_streams(parsed: dict, timeout: int = 10) -> dict:
         "high_q": f"{hw}x{hh}" if (hw and hh) else str(high.get("ratio") or "high"),
         "codec": high.get("codec") or low.get("codec") or "",
         "same_stream": same_stream,
-        "filesize_low": low.get("filesize"),
-        "filesize_high": high.get("filesize"),
+        "prefer_single_high": prefer_single_high,
+        "filesize_low": sz_low,
+        "filesize_high": sz_high,
     }
 
 

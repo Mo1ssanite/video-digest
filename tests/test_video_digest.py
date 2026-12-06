@@ -1642,15 +1642,15 @@ class TestDouyinSupport(VideoDigestTestBase):
 
         requested_ratios = []
 
-        def fake_range_probe(req, timeout=10):
+        def fake_range_probe(req, timeout=6):
             u = req.full_url
             requested_ratios.append(u)
             if "ratio=720p" in u:
                 raise TimeoutError("timed out")
             if "ratio=540p" in u:
-                return FakeRangeResp("https://cdn.example/540.mp4", _make_mock_mp4_header(540, 960), 2400000)
+                return FakeRangeResp("https://cdn.example/540.mp4", _make_mock_mp4_header(540, 960), 15_000_000)
             if "ratio=1080p" in u:
-                return FakeRangeResp("https://cdn.example/1080.mp4", _make_mock_mp4_header(1080, 1920), 3100000)
+                return FakeRangeResp("https://cdn.example/1080.mp4", _make_mock_mp4_header(1080, 1920), 60_000_000)
             raise AssertionError(f"unexpected probe url (default should not be called): {u}")
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_range_probe):
@@ -1659,23 +1659,86 @@ class TestDouyinSupport(VideoDigestTestBase):
         self.assertEqual(res["low_q"], "540x960")
         self.assertEqual(res["high_q"], "1080x1920")
         self.assertFalse(res["same_stream"])
+        self.assertFalse(res["prefer_single_high"])
         self.assertTrue(res["low_url"].startswith("https://cdn.example/540.mp4"))
         self.assertTrue(res["high_url"].startswith("https://cdn.example/1080.mp4"))
         self.assertFalse(any("ratio=default" in u for u in requested_ratios))
 
+        # Small high stream (<=12MB) or close size ratio triggers prefer_single_high=True
+        def fake_small_probe(req, timeout=6):
+            u = req.full_url
+            if "ratio=540p" in u:
+                return FakeRangeResp("https://cdn.example/540s.mp4", _make_mock_mp4_header(540, 960), 2_400_000)
+            if "ratio=1080p" in u:
+                return FakeRangeResp("https://cdn.example/1080s.mp4", _make_mock_mp4_header(1080, 1920), 3_000_000)
+            raise AssertionError(f"720p should not be probed when 540p+1080p succeeded: {u}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_small_probe):
+            res_small = dc.probe_douyin_streams(parsed)
+        self.assertTrue(res_small["prefer_single_high"])
+
+        def fake_close_probe(req, timeout=6):
+            u = req.full_url
+            if "ratio=540p" in u:
+                return FakeRangeResp("https://cdn.example/540c.mp4", _make_mock_mp4_header(576, 1024), 11_960_000)
+            if "ratio=1080p" in u:
+                return FakeRangeResp("https://cdn.example/1080c.mp4", _make_mock_mp4_header(1080, 1920), 14_700_000)
+            raise TimeoutError("unexpected")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_close_probe):
+            res_close = dc.probe_douyin_streams(parsed)
+        self.assertTrue(res_close["prefer_single_high"])
+
+        # Fallback to 720p when 1080p times out concurrently
+        seen_fb720 = []
+
+        def fake_1080_timeout(req, timeout=6):
+            u = req.full_url
+            seen_fb720.append(u)
+            if "ratio=1080p" in u:
+                raise TimeoutError("1080p timed out")
+            if "ratio=540p" in u:
+                return FakeRangeResp("https://cdn.example/540f.mp4", _make_mock_mp4_header(540, 960), 13_000_000)
+            if "ratio=720p" in u:
+                return FakeRangeResp("https://cdn.example/720f.mp4", _make_mock_mp4_header(720, 1280), 30_000_000)
+            raise AssertionError(f"unexpected: {u}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_1080_timeout):
+            res_720 = dc.probe_douyin_streams(parsed)
+        self.assertEqual(res_720["high_q"], "720x1280")
+        self.assertTrue(any("ratio=720p" in u for u in seen_fb720))
+
         # Dedupe when 540p and 1080p resolve to identical file size -> same_stream=True
-        def fake_same_size(req, timeout=10):
-            return FakeRangeResp("https://cdn.example/only.mp4", _make_mock_mp4_header(720, 1280), 2100000)
+        def fake_same_size(req, timeout=6):
+            return FakeRangeResp("https://cdn.example/only.mp4", _make_mock_mp4_header(720, 1280), 2_100_000)
 
         with mock.patch("urllib.request.urlopen", side_effect=fake_same_size):
             res_same = dc.probe_douyin_streams(parsed)
         self.assertTrue(res_same["same_stream"])
+        self.assertTrue(res_same["prefer_single_high"])
 
-        # Short-video adaptive min_gap vs explicit min_gap
-        self.assertLessEqual(vsf.effective_min_gap(6.6, min_gap=None, max_frames=40), 1.5)
-        self.assertLessEqual(vsf.effective_min_gap(35.0, min_gap=None, max_frames=40), 3.0)
+        # Short-video adaptive min_gap & max_frames cap vs explicit values
+        self.assertEqual(vsf.effective_max_frames(6.6, max_frames=None, default_max=40), 8)
+        self.assertEqual(vsf.effective_max_frames(22.0, max_frames=None, default_max=40), 12)
+        self.assertEqual(vsf.effective_max_frames(45.0, max_frames=None, default_max=40), 18)
+        self.assertEqual(vsf.effective_max_frames(300.0, max_frames=None, default_max=40), 40)
+        self.assertEqual(vsf.effective_max_frames(6.6, max_frames=25, default_max=40), 25)
+        self.assertLessEqual(vsf.effective_min_gap(6.6, min_gap=None, max_frames=8), 1.5)
+        self.assertLessEqual(vsf.effective_min_gap(35.0, min_gap=None, max_frames=18), 3.0)
         self.assertGreater(vsf.effective_min_gap(600.0, min_gap=None, max_frames=40), 5.0)
         self.assertEqual(vsf.effective_min_gap(600.0, min_gap=8.0, max_frames=40), 8.0)
+
+        # Portrait higher-positioned subtitles (y=0.68..0.78) must be detected by calibrated band
+        portrait_hard = []
+        for k in range(5):
+            arr = np.full((320, 180, 3), 24, dtype=np.uint8)
+            y0, y1 = int(320 * 0.68), int(320 * 0.78)
+            x0, x1 = int(180 * (0.14 + 0.04 * (k % 3))), int(180 * 0.86)
+            for yy in range(y0, y1, 4):
+                for xx in range(x0, x1, 5):
+                    arr[yy:yy + 2, xx:xx + 3] = 240 if ((yy + xx + k * 7) % 2 == 0) else 35
+            portrait_hard.append(arr)
+        self.assertTrue(vsf.detect_bottom_hard_subs_from_arrays(portrait_hard, is_portrait=True)["detected"])
 
     def test_21_douyin_video_and_images_end_to_end_offline(self):
         # 21a. Image post end-to-end without ffmpeg installed

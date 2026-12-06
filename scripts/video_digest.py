@@ -416,7 +416,7 @@ def main():
     ap.add_argument("--whisper", action="store_true", help="无字幕时用本地 faster-whisper 转录（可选）")
     ap.add_argument("--whisper-model", default="base", help="Whisper 模型大小（默认 base）")
     ap.add_argument("--whisper-lang", default=None, help="Whisper 指定语种（默认自动识别）")
-    ap.add_argument("--max-frames", type=int, default=40)
+    ap.add_argument("--max-frames", type=int, default=None, help="最大关键帧预算（默认按片长自适应：短片 8~18 帧、长片 40 帧）")
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐")
     ap.add_argument("--no-comments", action="store_true", help="不抓取置顶与高赞评论")
     ap.add_argument("--no-summary", action="store_true", help="不抓取 B 站官方 AI 总结与章节")
@@ -594,6 +594,7 @@ def main():
                     process_src,
                     Path(a.out),
                     max_frames=a.max_frames,
+                    default_max_frames=40,
                     min_gap=None,
                     pct=90.0,
                     sample_fps=3.0,
