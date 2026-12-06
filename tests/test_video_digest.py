@@ -263,7 +263,8 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
         }
         buf_out = io.StringIO()
         buf_err = io.StringIO()
-        with mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
              mock.patch.object(sys, "argv", [
                  "video_scene_frames.py", "https://www.bilibili.com/video/BV1test123456",
                  "-o", str(self.out_dir), "--json",
@@ -279,8 +280,9 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
         self.assertEqual(parsed["sheet_layout"]["orientation"], "landscape")
 
         # Missing file raises RuntimeError in process(), not SystemExit
-        with self.assertRaises(RuntimeError):
-            vsf.process(str(Path(self.tmp) / "missing.mp4"), self.out_dir)
+        with mock.patch("bili_common.require_ffmpeg"):
+            with self.assertRaises(RuntimeError):
+                vsf.process(str(Path(self.tmp) / "missing.mp4"), self.out_dir)
 
         # grab_frames CDN failover
         grab_urls = []
@@ -333,7 +335,8 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
             }
 
         buf = io.StringIO()
-        with mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=anon3"), \
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=anon3"), \
              mock.patch("bili_common.get_view_or_raise", return_value=fake_view) as m_view, \
              mock.patch("bili_common.get_subtitles_full", return_value=("第二集内容。", "CC字幕", "zh", [(0.0, 2.0, "第二集内容。")])), \
              mock.patch("bili_common.get_chapters", return_value=[]), \
@@ -382,7 +385,8 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
             }
 
         buf_yt = io.StringIO()
-        with mock.patch("video_scene_frames.ytdlp_meta", return_value={
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.ytdlp_meta", return_value={
                  "id": "yt123", "title": "My Great Talk", "uploader": "Channel", "duration": 30.0, "description": "Desc",
              }), \
              mock.patch("video_digest.fetch_ytdlp_subtitles", side_effect=fake_yt_sub), \
@@ -420,7 +424,8 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
                 "frames": [{"t": 2.0, "file": str(jf), "representative": True}],
             }
 
-        with mock.patch("video_scene_frames.probe", return_value={"duration": 12.0}), \
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value={"duration": 12.0}), \
              mock.patch("bili_common.whisper_transcribe_file", return_value=(
                  "本地视频语音测试", [(1.0, 3.0, "本地视频语音测试")], "zh", None
              )), \

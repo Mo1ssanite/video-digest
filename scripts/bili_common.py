@@ -110,6 +110,18 @@ def jitter(lo=0.8, hi=2.0):
     time.sleep(random.uniform(lo, hi))
 
 
+def safe_print(msg, stream=None, flush=False):
+    """Print text safely even when console encoding (e.g., Windows cp1252) cannot encode CJK/Unicode."""
+    target = stream if stream is not None else sys.stdout
+    text = str(msg)
+    try:
+        print(text, file=target, flush=flush)
+    except UnicodeEncodeError:
+        enc = getattr(target, "encoding", None) or "ascii"
+        safe_text = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe_text, file=target, flush=flush)
+
+
 def ffmpeg_install_hint() -> str:
     """Return a concise one-line install command for ffmpeg/ffprobe on the current OS."""
     if os.name == "nt":

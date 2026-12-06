@@ -757,7 +757,7 @@ def main():
     log_stream = sys.stderr if a.json else sys.stdout
 
     def _log(msg):
-        print(msg, file=log_stream, flush=True)
+        bc.safe_print(msg, stream=log_stream, flush=True)
 
     def _emit(payload):
         if a.json:

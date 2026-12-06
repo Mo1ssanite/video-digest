@@ -40,8 +40,7 @@ _LOG_TO_STDERR = False
 
 
 def log(msg):
-    stream = sys.stderr if _LOG_TO_STDERR else sys.stdout
-    print(msg, file=stream)
+    bc.safe_print(msg, stream=sys.stderr if _LOG_TO_STDERR else sys.stdout)
 
 
 def _cookie():
