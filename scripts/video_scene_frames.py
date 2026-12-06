@@ -661,6 +661,304 @@ def build_contact_sheets(frames, outdir):
     return sheets, sheet_meta
 
 
+def detect_bottom_hard_subs_from_arrays(frames_rgb, is_portrait: bool = False) -> dict:
+    """Detect whether frames contain changing bottom burned-in subtitles without OCR."""
+    if not frames_rgb:
+        return {"detected": False, "samples": 0}
+
+    if is_portrait:
+        y0_r, y1_r, x0_r, x1_r = 0.72, 0.92, 0.08, 0.92
+    else:
+        y0_r, y1_r, x0_r, x1_r = 0.78, 0.96, 0.12, 0.88
+
+    dx_list, dy_list, row_peaks, strip_diffs = [], [], [], []
+    prev_strip = None
+    for frame in frames_rgb:
+        arr = np.asarray(frame)
+        if arr.ndim == 3 and arr.shape[2] >= 3:
+            gray = (
+                0.299 * arr[:, :, 0].astype(np.float32)
+                + 0.587 * arr[:, :, 1].astype(np.float32)
+                + 0.114 * arr[:, :, 2].astype(np.float32)
+            )
+        elif arr.ndim == 2:
+            gray = arr.astype(np.float32)
+        else:
+            continue
+
+        h, w = gray.shape
+        y0, y1 = max(0, int(h * y0_r)), min(h, int(h * y1_r))
+        x0, x1 = max(0, int(w * x0_r)), min(w, int(w * x1_r))
+        if y1 <= y0 + 1 or x1 <= x0 + 1:
+            continue
+        strip = gray[y0:y1, x0:x1]
+        dx = np.abs(np.diff(strip, axis=1)) > 28.0
+        dy = np.abs(np.diff(strip, axis=0)) > 28.0
+        dx_list.append(float(dx.mean()))
+        dy_list.append(float(dy.mean()))
+        row_peaks.append(float(dx.mean(axis=1).max()))
+        if prev_strip is not None and prev_strip.shape == strip.shape:
+            strip_diffs.append(float(np.abs(strip - prev_strip).mean()))
+        prev_strip = strip
+
+    n = len(dx_list)
+    if n == 0:
+        return {"detected": False, "samples": 0}
+
+    med_dx = float(np.median(dx_list))
+    p75_dx = float(np.percentile(dx_list, 75))
+    med_dy = float(np.median(dy_list))
+    max_row_dx = float(np.median(row_peaks))
+    med_diff = float(np.median(strip_diffs)) if strip_diffs else 0.0
+    detected = bool(
+        n >= 3
+        and p75_dx >= 0.035
+        and med_dx >= 0.018
+        and med_dy >= 0.018
+        and max_row_dx >= 0.06
+        and med_diff >= 3.0
+    )
+    return {
+        "detected": detected,
+        "med_dx": round(med_dx, 4),
+        "p75_dx": round(p75_dx, 4),
+        "med_dy": round(med_dy, 4),
+        "max_row_dx": round(max_row_dx, 4),
+        "med_diff": round(med_diff, 2),
+        "samples": n,
+    }
+
+
+def detect_bottom_hard_subs(video_path, duration: float = 0.0, num_samples: int = 12) -> dict:
+    """Sample a few low-res frames from local video to detect bottom burned-in subtitles."""
+    try:
+        meta = probe(video_path) or {}
+        w = int(meta.get("width") or 640)
+        h = int(meta.get("height") or 360)
+        dur = float(duration or meta.get("duration") or 60.0)
+        is_portrait = bool(h > w and w > 0)
+        if w > 0 and h > 0:
+            scale = 360.0 / float(min(w, h))
+            nw = max(16, int(round(w * scale)) // 2 * 2)
+            nh = max(16, int(round(h * scale)) // 2 * 2)
+        else:
+            nw, nh = 640, 360
+
+        fps = max(0.05, min(0.5, float(num_samples) / max(dur, 10.0)))
+        cmd = [
+            "ffmpeg", "-v", "error", "-i", str(video_path),
+            "-vf", f"fps={fps:.4f},scale={nw}:{nh}",
+            "-frames:v", str(int(num_samples)),
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+        ]
+        r = subprocess.run(cmd, capture_output=True, timeout=45)
+        raw = r.stdout or b""
+        frame_bytes = nw * nh * 3
+        if frame_bytes <= 0 or len(raw) < frame_bytes:
+            return {"detected": False, "samples": 0}
+        count = min(int(num_samples), len(raw) // frame_bytes)
+        frames_rgb = [
+            np.frombuffer(raw[i * frame_bytes:(i + 1) * frame_bytes], dtype=np.uint8).reshape((nh, nw, 3))
+            for i in range(count)
+        ]
+        return detect_bottom_hard_subs_from_arrays(frames_rgb, is_portrait=is_portrait)
+    except Exception as e:
+        return {"detected": False, "samples": 0, "error": str(e)[:120]}
+
+
+def select_subtitle_strip_times(duration: float, segments=None, max_strips: int = 48):
+    """Select representative timestamps for bottom subtitle strips, capped at max_strips."""
+    max_n = max(1, int(max_strips))
+    dur = float(duration or 0.0)
+    pts = []
+    if segments:
+        for seg in segments:
+            f, to, txt = _seg_fields(seg)
+            if not txt:
+                continue
+            mid = round((f + to) / 2.0, 2) if to >= f else round(f, 2)
+            if pts and abs(mid - pts[-1]) < 1.5:
+                continue
+            pts.append(max(0.0, mid))
+        if len(pts) > max_n:
+            idx = np.linspace(0, len(pts) - 1, max_n).round().astype(int)
+            seen_i = set()
+            pts = [pts[int(i)] for i in idx if not (int(i) in seen_i or seen_i.add(int(i)))]
+        return pts
+
+    end = max(1.0, dur - 1.0) if dur > 2.0 else max(0.5, dur * 0.8)
+    step = max(2.5, end / float(max_n))
+    t = min(1.0, end * 0.5)
+    while t <= end + 1e-6 and len(pts) < max_n:
+        pts.append(round(t, 2))
+        t += step
+    return pts
+
+
+def render_subtitle_strip_sheets(
+    strip_items,
+    out_dir: Path,
+    rows_per_sheet: int = 16,
+    max_sheets: int = 3,
+    strip_width: int = 960,
+):
+    """Stack (timestamp, PIL.Image) subtitle strips vertically with timestamp rail; shrink trailing page."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    cap = max(1, int(rows_per_sheet)) * max(1, int(max_sheets))
+    items = list(strip_items or [])[:cap]
+    if not items:
+        return [], {
+            "sheets": 0,
+            "strips": 0,
+            "rows_per_sheet": rows_per_sheet,
+            "max_sheets": max_sheets,
+        }
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        font = ImageFont.load_default(size=22)
+    except Exception:
+        font = ImageFont.load_default()
+    label_w = 92
+    gap_px = 2
+    sheets = []
+
+    for start_i in range(0, len(items), rows_per_sheet):
+        chunk = items[start_i:start_i + rows_per_sheet]
+        resized = []
+        total_h = gap_px * max(0, len(chunk) - 1)
+        for t, im in chunk:
+            iw, ih = im.size
+            if iw <= 0 or ih <= 0:
+                continue
+            nh = max(24, int(round(ih * (strip_width / float(iw)))))
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+            tile = im.convert("RGB").resize((strip_width, nh), resample)
+            resized.append((t, tile, nh))
+            total_h += nh
+        if not resized:
+            continue
+
+        canvas = Image.new("RGB", (label_w + strip_width, total_h), (24, 28, 38))
+        draw = ImageDraw.Draw(canvas)
+        y = 0
+        for row_idx, (t, tile, nh) in enumerate(resized):
+            draw.rectangle([0, y, label_w - 1, y + nh - 1], fill=(20, 24, 33))
+            label = "%02d:%02d" % (int(t) // 60, int(t) % 60)
+            l_bb, t_bb, r_bb, b_bb = draw.textbbox((0, 0), label, font=font)
+            tw, th = r_bb - l_bb, b_bb - t_bb
+            tx = max(4, (label_w - tw) // 2 - l_bb)
+            ty = y + max(2, (nh - th) // 2 - t_bb)
+            draw.text((tx, ty), label, font=font, fill=(240, 244, 248))
+            canvas.paste(tile, (label_w, y))
+            tile.close()
+            y += nh
+            if row_idx < len(resized) - 1:
+                draw.rectangle([0, y, label_w + strip_width - 1, y + gap_px - 1], fill=(70, 75, 85))
+                y += gap_px
+
+        out_p = out_dir / f"sub_strip_{len(sheets) + 1:02d}.jpg"
+        canvas.save(str(out_p), quality=88)
+        canvas.close()
+        sheets.append(str(out_p))
+
+    return sheets, {
+        "sheets": len(sheets),
+        "strips": len(items),
+        "rows_per_sheet": rows_per_sheet,
+        "max_sheets": max_sheets,
+    }
+
+
+def build_subtitle_strip_sheets(
+    video_path,
+    duration: float,
+    out_dir: Path,
+    segments=None,
+    rows_per_sheet: int = 16,
+    max_sheets: int = 3,
+):
+    """Extract bottom subtitle strips from local low-res video in a single sequential pass."""
+    from PIL import Image
+
+    cap = max(1, int(rows_per_sheet)) * max(1, int(max_sheets))
+    targets = select_subtitle_strip_times(duration, segments=segments, max_strips=cap)
+    if not targets:
+        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
+
+    meta = probe(video_path) or {}
+    w = int(meta.get("width") or 640)
+    h = int(meta.get("height") or 360)
+    is_portrait = bool(h > w and w > 0)
+    if w > 0 and h > 0:
+        scale = 360.0 / float(min(w, h))
+        nw = max(16, int(round(w * scale)) // 2 * 2)
+        nh = max(16, int(round(h * scale)) // 2 * 2)
+    else:
+        nw, nh = 640, 360
+
+    if is_portrait:
+        cy = int(nh * 0.71)
+        ch = max(16, int(nh * 0.22) // 2 * 2)
+    else:
+        cy = int(nh * 0.78)
+        ch = max(16, int(nh * 0.20) // 2 * 2)
+    ch = min(ch, nh - cy)
+    cw = nw
+    sample_fps = 1.0
+    frame_bytes = cw * ch * 3
+    if frame_bytes <= 0:
+        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
+
+    cmd = [
+        "ffmpeg", "-v", "error", "-i", str(video_path),
+        "-vf", f"fps={sample_fps:.2f},scale={nw}:{nh},crop={cw}:{ch}:0:{cy}",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+    ]
+    decoded = []
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        while True:
+            buf = p.stdout.read(frame_bytes)
+            if len(buf) < frame_bytes:
+                break
+            decoded.append(np.frombuffer(buf, dtype=np.uint8).reshape((ch, cw, 3)).copy())
+    finally:
+        if p.stdout:
+            p.stdout.close()
+        p.wait()
+
+    if not decoded:
+        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
+
+    strip_items = []
+    prev_arr = None
+    for ts in targets:
+        idx = min(len(decoded) - 1, max(0, int(round(ts * sample_fps))))
+        arr = decoded[idx]
+        if not segments and prev_arr is not None:
+            if float(np.abs(arr.astype(np.float32) - prev_arr.astype(np.float32)).mean()) < 2.5:
+                continue
+        prev_arr = arr
+        strip_items.append((ts, Image.fromarray(arr)))
+
+    try:
+        return render_subtitle_strip_sheets(
+            strip_items,
+            out_dir,
+            rows_per_sheet=rows_per_sheet,
+            max_sheets=max_sheets,
+        )
+    finally:
+        for _, im in strip_items:
+            try:
+                im.close()
+            except Exception:
+                pass
+
+
 # ---------- Main Pipeline ----------
 
 def process(
@@ -677,6 +975,9 @@ def process(
     name_override=None,
     bili_view=None,
     must_include=None,
+    subtitle_strip="off",
+    subtitle_segments=None,
+    max_strip_sheets=3,
 ):
     tmpdir = None
     bili = None
@@ -702,6 +1003,7 @@ def process(
             if not force and bc.frames_done(outroot / name):
                 log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
                 prev_frames, prev_sheets, prev_layout = [], [], {}
+                prev_strips, prev_det = [], None
                 prev_meta = outroot / name / "meta.json"
                 if prev_meta.exists():
                     try:
@@ -709,12 +1011,15 @@ def process(
                         prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
                         prev_sheets = j.get("contact_sheets") or []
                         prev_layout = j.get("sheet_layout") or {}
+                        prev_strips = j.get("subtitle_strips") or []
+                        prev_det = j.get("hard_sub_detection")
                     except Exception as e:
                         log(f"      跳过时读旧 meta 失败: {e}")
                 return {
                     "meta": meta, "name": name, "points": [],
                     "frames": prev_frames, "contact_sheets": prev_sheets,
-                    "sheet_layout": prev_layout, "skipped": True,
+                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
+                    "hard_sub_detection": prev_det, "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
             log(f"      下探路流（{bili['low_q']} 整段）...")
@@ -730,6 +1035,7 @@ def process(
             if not force and bc.frames_done(outroot / name):
                 log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
                 prev_frames, prev_sheets, prev_layout = [], [], {}
+                prev_strips, prev_det = [], None
                 prev_meta = outroot / name / "meta.json"
                 if prev_meta.exists():
                     try:
@@ -737,6 +1043,8 @@ def process(
                         prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
                         prev_sheets = j.get("contact_sheets") or []
                         prev_layout = j.get("sheet_layout") or {}
+                        prev_strips = j.get("subtitle_strips") or []
+                        prev_det = j.get("hard_sub_detection")
                         meta = j.get("probe") or {"duration": url_meta.get("duration") or 0}
                     except Exception:
                         meta = {"duration": url_meta.get("duration") or 0}
@@ -745,7 +1053,8 @@ def process(
                 return {
                     "meta": meta, "name": name, "points": [],
                     "frames": prev_frames, "contact_sheets": prev_sheets,
-                    "sheet_layout": prev_layout, "skipped": True,
+                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
+                    "hard_sub_detection": prev_det, "skipped": True,
                 }
             log("[1/4] 下载探路流（最低清晰度）...")
             probe_file = fetch_url(src, tmpdir, "low")
@@ -842,6 +1151,32 @@ def process(
             orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
             log(f"      联系表 {len(sheets)} 张（{sheet_meta.get('cols')}×{sheet_meta.get('rows')} {orient}，精确到 0.1s）")
 
+        subtitle_strips = []
+        hard_sub_det = None
+        strip_mode = str(subtitle_strip or "off").strip().lower()
+        if strip_mode in ("auto", "on") and probe_file and Path(probe_file).is_file():
+            if strip_mode == "auto":
+                hard_sub_det = detect_bottom_hard_subs(probe_file, duration=real_dur)
+                run_strip = bool(hard_sub_det.get("detected"))
+                log(
+                    "      硬字幕探测：%s（edge=%.3f, diff=%.1f）"
+                    % ("检测到，生成字幕条拼图" if run_strip else "未检测到明显底部硬字幕，跳过",
+                       hard_sub_det.get("p75_dx") or 0.0, hard_sub_det.get("med_diff") or 0.0)
+                )
+            else:
+                hard_sub_det = {"mode": "on", "detected": True}
+                run_strip = True
+            if run_strip:
+                subtitle_strips, strip_meta = build_subtitle_strip_sheets(
+                    probe_file,
+                    real_dur,
+                    outdir / "sheets",
+                    segments=subtitle_segments,
+                    max_sheets=max_strip_sheets,
+                )
+                if subtitle_strips:
+                    log(f"      字幕条拼图 {len(subtitle_strips)} 张（{strip_meta.get('strips')} 句，零额外流量）")
+
         info = {
             "source": str(src),
             "name": name,
@@ -860,6 +1195,8 @@ def process(
             "points": points,
             "contact_sheets": sheets,
             "sheet_layout": sheet_meta,
+            "subtitle_strips": subtitle_strips,
+            "hard_sub_detection": hard_sub_det,
             "frames": (
                 [{"t": t, "file": f, "representative": True} for t, f in frames]
                 + [{"t": t, "file": f, "representative": False} for t, f in skipped]
@@ -1391,6 +1728,8 @@ def main():
     ap.add_argument("--find", default=None, help="在已归档字幕 segments 中反查可疑词精确时间并优先复用或补抽原帧（逗号分隔）")
     ap.add_argument("--pad", type=float, default=0.0, help="配合 --at 或 --find，在目标时刻前后扩展 ±N 秒包络帧")
     ap.add_argument("--crop", default=None, help="配合 --at 或 --find 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
+    ap.add_argument("--subtitle-strip", choices=["auto", "on", "off"], default="off", help="底部硬字幕条带拼图模式（auto/on/off）")
+    ap.add_argument("--no-subtitle-strip", action="store_true", help="关闭底部硬字幕条带拼图")
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐（直接取变化峰值）")
     ap.add_argument("--dry", action="store_true", help="只检测不取帧")
     ap.add_argument("--force", action="store_true", help="已有帧也重跑")
@@ -1436,6 +1775,7 @@ def main():
                 }, ensure_ascii=False))
             return 0
 
+        strip_mode = "off" if a.no_subtitle_strip else a.subtitle_strip
         info = process(
             src,
             Path(a.out),
@@ -1447,6 +1787,7 @@ def main():
             gap=a.gap,
             force=a.force,
             snap_stable=not a.no_snap,
+            subtitle_strip=strip_mode,
         )
         if a.json:
             outdir = Path(a.out) / info["name"]
@@ -1458,6 +1799,8 @@ def main():
                 "meta_json": str(outdir / "meta.json") if not a.dry else None,
                 "contact_sheets": info.get("contact_sheets") or [],
                 "sheet_layout": info.get("sheet_layout") or {},
+                "subtitle_strips": info.get("subtitle_strips") or [],
+                "hard_sub_detection": info.get("hard_sub_detection"),
                 "frame_count": len(rep_frames),
                 "points": info.get("points") or [],
                 "video_kind": info.get("video_kind"),

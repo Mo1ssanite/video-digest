@@ -302,6 +302,17 @@ def render_md(info, frames, points):
             for s in sheets:
                 lines.append("- `%s`" % s)
             lines.append("")
+        sub_strips = info.get("subtitle_strips") or []
+        if sub_strips:
+            lines += [
+                "### 底部硬字幕校对条带（%d 张）" % len(sub_strips),
+                "",
+                "> 说明：检测到画面底部存在明显变化的文字条带，已直接从本地 360p 探路流零额外流量截取拼接（最多 3 张），用于与上方 AI 字幕交叉校对；若原片底部实为非字幕装饰条可忽略，或下次加 `--no-subtitle-strip` 关闭。",
+                "",
+            ]
+            for st_p in sub_strips:
+                lines.append("- `%s`" % st_p)
+            lines.append("")
         page = info.get("page") or 1
         for item in norm_frames:
             t, f = item["t"], item["file"]
@@ -333,6 +344,13 @@ def main():
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐")
     ap.add_argument("--no-comments", action="store_true", help="不抓取置顶与高赞评论")
     ap.add_argument("--no-summary", action="store_true", help="不抓取 B 站官方 AI 总结与章节")
+    ap.add_argument(
+        "--subtitle-strip",
+        choices=["auto", "on", "off"],
+        default="auto",
+        help="底部硬字幕条带拼图模式（默认 auto：仅在 AI 字幕或无字幕且检测到硬字幕时自动生成，最多 3 张）",
+    )
+    ap.add_argument("--no-subtitle-strip", action="store_true", help="关闭底部硬字幕条带拼图")
     ap.add_argument("--force", action="store_true", help="已有档案也重跑")
     ap.add_argument("--json", action="store_true", help="以 JSON 格式输出摘要到 stdout（适合 Agent 调用）")
     a = ap.parse_args()
@@ -464,6 +482,13 @@ def main():
             log("[抽帧] 开始...")
             try:
                 chapter_anchors = [c["from"] for c in (info.get("chapters") or [])]
+                if a.no_subtitle_strip or a.subtitle_strip == "off":
+                    eff_strip = "off"
+                elif a.subtitle_strip == "on":
+                    eff_strip = "on"
+                else:
+                    eff_strip = "auto" if info.get("sub_src") in ("AI字幕", "无字幕") else "off"
+
                 got = vsf.process(
                     process_src,
                     Path(a.out),
@@ -478,11 +503,15 @@ def main():
                     name_override=folder_name,
                     bili_view=bili_view,
                     must_include=chapter_anchors,
+                    subtitle_strip=eff_strip,
+                    subtitle_segments=info.get("segments") or [],
                 )
                 frames = bc.normalize_frames(got.get("frames"), representative_only=True)
                 points = got.get("points") or []
                 info["contact_sheets"] = got.get("contact_sheets") or []
                 info["sheet_layout"] = got.get("sheet_layout") or {}
+                info["subtitle_strips"] = got.get("subtitle_strips") or []
+                info["hard_sub_detection"] = got.get("hard_sub_detection")
                 info["video_kind"] = got.get("video_kind")
                 out = Path(a.out) / got["name"]
             except Exception as e:
@@ -501,6 +530,8 @@ def main():
                     "frames": frames,
                     "contact_sheets": info.get("contact_sheets") or [],
                     "sheet_layout": info.get("sheet_layout") or {},
+                    "subtitle_strips": info.get("subtitle_strips") or [],
+                    "hard_sub_detection": info.get("hard_sub_detection"),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -534,6 +565,8 @@ def main():
                 "meta_json": str(meta_path),
                 "contact_sheets": info.get("contact_sheets") or [],
                 "sheet_layout": info.get("sheet_layout") or {},
+                "subtitle_strips": info.get("subtitle_strips") or [],
+                "hard_sub_detection": info.get("hard_sub_detection"),
                 "frame_count": len(frames),
                 "subtitle_source": info.get("sub_src") or "",
                 "subtitle_chars": len(info.get("transcript") or ""),
@@ -570,6 +603,7 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
     meta_path = out_dir / "meta.json"
     info = dict(fallback_info or {})
     frames, sheets, layout = [], [], {}
+    sub_strips = []
     if meta_path.exists():
         try:
             j = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -578,6 +612,7 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
             frames = bc.normalize_frames(j.get("frames"), representative_only=True)
             sheets = j.get("contact_sheets") or info.get("contact_sheets") or []
             layout = j.get("sheet_layout") or info.get("sheet_layout") or {}
+            sub_strips = j.get("subtitle_strips") or info.get("subtitle_strips") or []
         except Exception:
             pass
     _emit_json({
@@ -588,6 +623,7 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "meta_json": str(meta_path) if meta_path.exists() else None,
         "contact_sheets": sheets,
         "sheet_layout": layout,
+        "subtitle_strips": sub_strips,
         "frame_count": len(frames),
         "subtitle_source": info.get("sub_src") or "",
         "subtitle_chars": len(info.get("transcript") or ""),

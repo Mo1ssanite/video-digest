@@ -1334,6 +1334,118 @@ class TestFindCropVerification(VideoDigestTestBase):
         self.assertIn("--crop bottom", md_ai)
         self.assertNotIn("--find", md_cc)
 
+    def test_18_hard_sub_detection_and_subtitle_strip_sheets(self):
+        # 18a. Synthetic hard-sub frames vs smooth gradient vs static watermark
+        hard_frames = []
+        static_frames = []
+        smooth_frames = []
+        for idx in range(5):
+            # Smooth frame (no subtitles)
+            sm = np.full((360, 640, 3), 40 + idx * 5, dtype=np.uint8)
+            smooth_frames.append(sm)
+
+            # Frame with changing high-contrast bottom text-like strokes (grid strokes)
+            hf = np.full((360, 640, 3), 30, dtype=np.uint8)
+            y_start = 290 + (idx % 2) * 4
+            for row_i, y in enumerate(range(y_start, y_start + 24, 4)):
+                for col_j, x in enumerate(range(100 + idx * 12, 540, 6)):
+                    if (row_i + col_j + idx) % 2 == 0:
+                        hf[y:y + 3, x:x + 4] = 245
+            hard_frames.append(hf)
+
+            # Static bottom watermark (identical across frames -> med_diff == 0)
+            st = np.full((360, 640, 3), 30, dtype=np.uint8)
+            for x in range(120, 520, 8):
+                st[296:318, x:x + 4] = 245
+            static_frames.append(st)
+
+        res_hard = vsf.detect_bottom_hard_subs_from_arrays(hard_frames, is_portrait=False)
+        res_smooth = vsf.detect_bottom_hard_subs_from_arrays(smooth_frames, is_portrait=False)
+        res_static = vsf.detect_bottom_hard_subs_from_arrays(static_frames, is_portrait=False)
+        self.assertTrue(res_hard["detected"], f"expected detected=True, got {res_hard}")
+        self.assertFalse(res_smooth["detected"], f"expected detected=False, got {res_smooth}")
+        self.assertFalse(res_static["detected"], f"expected detected=False for static overlay, got {res_static}")
+
+        # 18b. select_subtitle_strip_times caps long segment list to max_strips=48
+        long_segs = [(i * 4.0, i * 4.0 + 3.5, f"第{i}句字幕") for i in range(120)]
+        picked_pts = vsf.select_subtitle_strip_times(480.0, segments=long_segs, max_strips=48)
+        self.assertEqual(len(picked_pts), 48)
+        self.assertEqual(picked_pts, sorted(picked_pts))
+
+        # 18c. render_subtitle_strip_sheets paginates (16+16+3), shrinks trailing page, caps at max_sheets=3
+        strip_items = [(float(i * 3 + 1), Image.new("RGB", (640, 72), (20 + i, 50, 90))) for i in range(35)]
+        sheets35, meta35 = vsf.render_subtitle_strip_sheets(
+            strip_items, Path(self.tmp) / "strips35", rows_per_sheet=16, max_sheets=3
+        )
+        self.assertEqual(len(sheets35), 3)
+        self.assertEqual(meta35["strips"], 35)
+        with Image.open(sheets35[0]) as s0, Image.open(sheets35[2]) as s2:
+            self.assertEqual(s0.size[0], s2.size[0])
+            self.assertLess(s2.size[1], s0.size[1])
+
+        strip_items60 = [(float(i * 2), Image.new("RGB", (640, 72), (80, 60, 40))) for i in range(60)]
+        sheets60, meta60 = vsf.render_subtitle_strip_sheets(
+            strip_items60, Path(self.tmp) / "strips60", rows_per_sheet=16, max_sheets=3
+        )
+        self.assertEqual(len(sheets60), 3)
+        self.assertEqual(meta60["strips"], 48)
+
+        # 18d. video_digest auto/off gating by sub_src & --no-subtitle-strip + render_md notice
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "no_cred.json")
+        fake_view = {"title": "硬字幕自检片", "cid": 111, "aid": 222, "duration": 60, "desc": "", "owner": {"name": "UP"}}
+        seen_modes = []
+
+        def fake_proc_strip(src, outroot, **kw):
+            seen_modes.append(kw.get("subtitle_strip"))
+            name = kw["name_override"]
+            jf = outroot / name / "frames" / "f00001.00s.jpg"
+            jf.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 360), (40, 40, 40)).save(jf)
+            strip_p = outroot / name / "sheets" / "sub_strip_01.jpg"
+            strip_p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (1052, 110), (30, 30, 30)).save(strip_p)
+            return {
+                "name": name, "points": [1.0],
+                "contact_sheets": [], "sheet_layout": {"orientation": "landscape", "cols": 1, "rows": 1, "cell": [960, 540]},
+                "subtitle_strips": [str(strip_p)] if kw.get("subtitle_strip") != "off" else [],
+                "hard_sub_detection": {"detected": True} if kw.get("subtitle_strip") == "auto" else None,
+                "video_kind": "讲解/录屏",
+                "frames": [{"t": 1.0, "file": str(jf), "representative": True}],
+            }
+
+        for sub_label, extra_args, exp_mode in (
+            ("AI字幕", [], "auto"),
+            ("CC字幕", [], "off"),
+            ("AI字幕", ["--no-subtitle-strip"], "off"),
+        ):
+            buf_vd = io.StringIO()
+            with mock.patch("bili_common.require_ffmpeg"), \
+                 mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=anon3"), \
+                 mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+                 mock.patch("bili_common.get_subtitles_full", return_value=("字幕内容", sub_label, "zh", [(0.0, 2.0, "字幕内容")])), \
+                 mock.patch("bili_common.get_chapters", return_value=[]), \
+                 mock.patch("bili_common.get_official_summary", return_value=None), \
+                 mock.patch("bili_common.get_top_comments", return_value=[]), \
+                 mock.patch("video_scene_frames.process", side_effect=fake_proc_strip), \
+                 mock.patch.object(sys, "argv", [
+                     "video_digest.py", "https://www.bilibili.com/video/BV1st1234567",
+                     "-o", str(self.out_dir), "--force", "--json", *extra_args,
+                 ]), \
+                 contextlib.redirect_stdout(buf_vd), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc_vd = vd.main()
+            self.assertEqual(rc_vd, 0)
+            res_vd = json.loads(buf_vd.getvalue().strip())
+            self.assertEqual(seen_modes[-1], exp_mode)
+            if exp_mode == "auto":
+                self.assertEqual(len(res_vd["subtitle_strips"]), 1)
+                md_text = Path(res_vd["index_md"]).read_text(encoding="utf-8")
+                self.assertIn("### 底部硬字幕校对条带（1 张）", md_text)
+                self.assertIn("--no-subtitle-strip", md_text)
+            else:
+                self.assertEqual(res_vd["subtitle_strips"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

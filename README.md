@@ -200,6 +200,7 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | `--no-frames` | `video_digest.py` | 只取平台字幕与信息，不抽帧（无需 `ffmpeg`） |
 | `--no-comments` | `video_digest.py` | 不抓取 B 站置顶与高赞评论 |
 | `--no-summary` | `video_digest.py` | 不抓取 B 站官方 AI 总结与章节目录 |
+| `--subtitle-strip auto\|on\|off` | 两者 | 底部硬字幕校对条带拼图（`video_digest.py` 默认 `auto`：检测到硬字幕时从 360p 探路流零流量拼出，最多 3 张；可用 `--no-subtitle-strip` 关闭） |
 | `--whisper` | `video_digest.py` | 平台无字幕时调用本地 `faster-whisper` 转录（保留时间轴） |
 | `--at "02:40,165.5"` | `video_scene_frames.py` | 按指定时间点直接补抽原图（支持秒数或 `mm:ss`），跳过探路扫描 |
 | `--find "词1,词2"` | `video_scene_frames.py` | 从已归档 `meta.json` 字幕反查精确秒数，优先复用已有截图或按需补抽原帧 |
