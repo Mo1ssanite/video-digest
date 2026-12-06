@@ -23,6 +23,7 @@ from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bili_common as bc
+import douyin_common as dc
 import video_scene_frames as vsf
 
 OUT_ROOT = Path(os.environ.get("VIDEO_DIGEST_OUT") or "./video-digest-out")
@@ -202,18 +203,80 @@ def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=
     }
 
 
-def _sheet_header_desc(sheet_meta: dict) -> str:
+def gather_douyin(
+    src,
+    enable_whisper=False,
+    whisper_model="base",
+    whisper_lang=None,
+):
+    """Fetch Douyin metadata (video or image post) without cookies; optionally transcribe probe stream."""
+    aweme_id, raw_item = dc.fetch_douyin_item(src)
+    parsed = dc.parse_douyin_item(aweme_id, raw_item)
+    is_images = parsed.get("media_kind") == "images"
+
+    text, src_label, lan, segs = "", ("图文作品（无音轨）" if is_images else "无字幕"), "", []
+    if (not is_images) and enable_whisper:
+        log("[字幕] 抖音无平台字幕，尝试拉取低清流供 faster-whisper 转录...")
+        tmp_w = None
+        try:
+            streams = dc.probe_douyin_streams(parsed)
+            tmp_w = Path(tempfile.mkdtemp(prefix="vd_dy_w_"))
+            probe_mp4 = vsf.douyin_download_probe(streams.get("low_urls") or streams["low_url"], tmp_w / "probe.mp4")
+            got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                str(probe_mp4),
+                duration=parsed.get("duration") or 0,
+                model_size=whisper_model,
+                language=whisper_lang,
+                log_fn=log,
+            )
+            if got:
+                text, src_label, lan, segs = got, "Whisper", w_lan, w_segs
+            else:
+                log("[字幕] Whisper 未成功: %s" % err)
+        except Exception as e:
+            log("[字幕] Whisper 转录准备失败: %s" % str(e)[:120])
+        finally:
+            if tmp_w and tmp_w.exists():
+                shutil.rmtree(tmp_w, ignore_errors=True)
+
+    info = {
+        "kind": "douyin_images" if is_images else "douyin",
+        "media_kind": parsed.get("media_kind") or "video",
+        "aweme_id": parsed["aweme_id"],
+        "bvid": "",
+        "page": 1,
+        "part": "",
+        "total_pages": 1,
+        "cid": None,
+        "title": parsed["title"],
+        "author": parsed.get("author") or "",
+        "duration": float(parsed.get("duration") or 0.0),
+        "desc": parsed.get("desc") or "",
+        "stats": parsed.get("stats") or {},
+        "chapters": parsed.get("chapters") or [],
+        "transcript": text,
+        "segments": segs,
+        "sub_src": src_label,
+        "lan": lan,
+        "url": parsed["url"],
+    }
+    return info, (aweme_id, raw_item)
+
+
+def _sheet_header_desc(sheet_meta: dict, label_mode: str = "time") -> str:
+    unit = "每格标序号" if label_mode == "index" else "每格标时间"
     if not sheet_meta:
-        return "联系表（每格标时间，先看这个定位再挑原图）："
+        return "联系表（%s，先看这个定位再挑原图）：" % unit
     cols = sheet_meta.get("cols") or "?"
     rows = sheet_meta.get("rows") or "?"
     orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
-    return "联系表（%s×%s %s，每格标时间，先看这个定位再挑原图）：" % (cols, rows, orient)
+    return "联系表（%s×%s %s，%s，先看这个定位再挑原图）：" % (cols, rows, orient, unit)
 
 
 def render_md(info, frames, points):
     norm_frames = bc.normalize_frames(frames, representative_only=True)
     dur = int(info.get("duration") or 0)
+    is_images = info.get("media_kind") == "images" or info.get("kind") == "douyin_images"
     heading = info.get("title") or "未命名视频"
     if info.get("total_pages", 1) > 1 and info.get("part"):
         heading = "%s (P%d: %s)" % (heading, info.get("page", 1), info["part"])
@@ -221,8 +284,18 @@ def render_md(info, frames, points):
     lines = ["# %s" % heading, ""]
     lines.append("- 来源：%s" % info["url"])
     if info.get("author"):
-        lines.append("- UP：%s" % info["author"])
-    lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
+        author_label = "UP" if info.get("kind", "bilibili") == "bilibili" else "作者"
+        lines.append("- %s：%s" % (author_label, info["author"]))
+    if is_images:
+        lines.append("- 类型：图文（%d 张）" % len(norm_frames))
+    else:
+        lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
+    stats = info.get("stats") or {}
+    if any(int(stats.get(k) or 0) > 0 for k in ("likes", "comments", "collects")):
+        lines.append(
+            "- 互动：👍 %d | 💬 %d | ⭐ %d"
+            % (int(stats.get("likes") or 0), int(stats.get("comments") or 0), int(stats.get("collects") or 0))
+        )
     lines.append("- 字幕来源：%s%s" % (
         info["sub_src"],
         ("（%s）" % info["lan"]) if info.get("lan") else "",
@@ -298,7 +371,7 @@ def render_md(info, frames, points):
         sheet_meta = info.get("sheet_layout") or {}
         lines += ["## 画面帧（%d 张）" % len(norm_frames), ""]
         if sheets:
-            lines += [_sheet_header_desc(sheet_meta)]
+            lines += [_sheet_header_desc(sheet_meta, label_mode="index" if is_images else "time")]
             for s in sheets:
                 lines.append("- `%s`" % s)
             lines.append("")
@@ -314,9 +387,12 @@ def render_md(info, frames, points):
                 lines.append("- `%s`" % st_p)
             lines.append("")
         page = info.get("page") or 1
-        for item in norm_frames:
+        for idx_f, item in enumerate(norm_frames, 1):
             t, f = item["t"], item["file"]
-            row = "- `%6.1fs` %s" % (t, os.path.basename(f))
+            if is_images:
+                row = "- `#%02d` %s" % (idx_f, os.path.basename(f))
+            else:
+                row = "- `%6.1fs` %s" % (t, os.path.basename(f))
             cue = bc.line_at(segs, t)
             if cue:
                 row += "  「%s」" % cue
@@ -371,11 +447,13 @@ def main():
     log("=" * 56)
 
     try:
-        if (not a.no_frames) or (not vsf.is_bili(src)) or a.whisper:
-            bc.require_ffmpeg(need_ffprobe=True)
         bili_view = None
+        douyin_prefetched = None
         is_anonymous_bili = False
+        url_fallback = False
         if vsf.is_bili(src):
+            if (not a.no_frames) or a.whisper:
+                bc.require_ffmpeg(need_ffprobe=True)
             if not os.environ.get("BILIBILI_COOKIE", "").strip():
                 try:
                     import bili_login as bl
@@ -398,70 +476,91 @@ def main():
             )
             folder_name = bc.out_name(info["bvid"], info["title"], page=info.get("page", 1))
             process_src = src
-        elif vsf.is_url(src):
-            tmp = Path(tempfile.mkdtemp(prefix="vd_"))
-            log("[1/3] 获取链接元数据与平台字幕...")
-            url_meta = vsf.ytdlp_meta(src)
-            folder_name = vsf.url_folder_name(src, url_meta)
-            text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
-
-            probe_dir_pre = Path(a.out) / folder_name
-            if not a.force and bc.already_processed(probe_dir_pre):
-                log("[跳过] 已有档案：%s" % probe_dir_pre)
-                log("        要重跑加 --force")
-                if a.json:
-                    _emit_skip_json(probe_dir_pre, folder_name)
-                return 0
-
-            need_video = (not a.no_frames) or (not text and a.whisper)
-            local_vid = None
-            local_meta = {}
-            if need_video:
-                log("[1/3] 下载（非B站源）...")
-                local_vid = vsf.fetch_url(src, tmp, "high")
-                local_meta = vsf.probe(str(local_vid)) or {}
-
-            duration = float(url_meta.get("duration") or local_meta.get("duration") or 0)
-            if not text and a.whisper and local_vid:
-                got, w_segs, w_lan, err = bc.whisper_transcribe_file(
-                    str(local_vid),
-                    duration=duration,
-                    model_size=a.whisper_model,
-                    language=a.whisper_lang,
-                    log_fn=log,
+        elif dc.is_douyin(src):
+            try:
+                info, douyin_prefetched = gather_douyin(
+                    src,
+                    enable_whisper=bool(a.whisper),
+                    whisper_model=a.whisper_model,
+                    whisper_lang=a.whisper_lang,
                 )
-                if got:
-                    text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
-                else:
-                    log("[字幕] Whisper 未成功: %s" % err)
+                if info.get("media_kind") != "images" and ((not a.no_frames) or a.whisper):
+                    bc.require_ffmpeg(need_ffprobe=True)
+                folder_name = bc.out_name(f"dy_{info['aweme_id']}", info["title"])
+                process_src = src
+            except dc.DouyinError as e:
+                if e.permanent:
+                    raise
+                log("[抖音] 分享页直连未成功（%s），尝试回退通用 yt-dlp 路径..." % e)
+                url_fallback = True
+        if (not vsf.is_bili(src)) and (url_fallback or (not dc.is_douyin(src))):
+            if vsf.is_url(src):
+                bc.require_ffmpeg(need_ffprobe=True)
+                tmp = Path(tempfile.mkdtemp(prefix="vd_"))
+                log("[1/3] 获取链接元数据与平台字幕...")
+                url_meta = vsf.ytdlp_meta(src)
+                folder_name = vsf.url_folder_name(src, url_meta)
+                text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
-            info = {
-                "kind": "url",
-                "bvid": "",
-                "page": 1,
-                "part": "",
-                "total_pages": 1,
-                "cid": None,
-                "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
-                "author": url_meta.get("uploader") or "",
-                "duration": duration,
-                "desc": url_meta.get("description") or "",
-                "transcript": text,
-                "segments": segs,
-                "sub_src": sub_label,
-                "lan": lan,
-                "url": url_meta.get("webpage_url") or src,
-            }
-            process_src = str(local_vid) if local_vid else src
-        else:
-            info = gather_local(
-                src,
-                enable_whisper=bool(a.whisper),
-                whisper_model=a.whisper_model,
-                whisper_lang=a.whisper_lang,
-            )
-            folder_name = bc.out_name("", info["title"])
-            process_src = src
+                probe_dir_pre = Path(a.out) / folder_name
+                if not a.force and bc.already_processed(probe_dir_pre):
+                    log("[跳过] 已有档案：%s" % probe_dir_pre)
+                    log("        要重跑加 --force")
+                    if a.json:
+                        _emit_skip_json(probe_dir_pre, folder_name)
+                    return 0
+
+                need_video = (not a.no_frames) or (not text and a.whisper)
+                local_vid = None
+                local_meta = {}
+                if need_video:
+                    log("[1/3] 下载（非B站源）...")
+                    local_vid = vsf.fetch_url(src, tmp, "high")
+                    local_meta = vsf.probe(str(local_vid)) or {}
+
+                duration = float(url_meta.get("duration") or local_meta.get("duration") or 0)
+                if not text and a.whisper and local_vid:
+                    got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                        str(local_vid),
+                        duration=duration,
+                        model_size=a.whisper_model,
+                        language=a.whisper_lang,
+                        log_fn=log,
+                    )
+                    if got:
+                        text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
+                    else:
+                        log("[字幕] Whisper 未成功: %s" % err)
+
+                info = {
+                    "kind": "url",
+                    "bvid": "",
+                    "page": 1,
+                    "part": "",
+                    "total_pages": 1,
+                    "cid": None,
+                    "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
+                    "author": url_meta.get("uploader") or "",
+                    "duration": duration,
+                    "desc": url_meta.get("description") or "",
+                    "transcript": text,
+                    "segments": segs,
+                    "sub_src": sub_label,
+                    "lan": lan,
+                    "url": url_meta.get("webpage_url") or src,
+                }
+                process_src = str(local_vid) if local_vid else src
+            else:
+                if (not a.no_frames) or a.whisper:
+                    bc.require_ffmpeg(need_ffprobe=True)
+                info = gather_local(
+                    src,
+                    enable_whisper=bool(a.whisper),
+                    whisper_model=a.whisper_model,
+                    whisper_lang=a.whisper_lang,
+                )
+                folder_name = bc.out_name("", info["title"])
+                process_src = src
 
         log("[元数据] %s | %d 秒" % (info["title"], int(info.get("duration") or 0)))
         log("[字幕] %s，%d 字" % (info["sub_src"], len(info.get("transcript") or "")))
@@ -482,7 +581,9 @@ def main():
             log("[抽帧] 开始...")
             try:
                 chapter_anchors = [c["from"] for c in (info.get("chapters") or [])]
-                if a.no_subtitle_strip or a.subtitle_strip == "off":
+                if info.get("media_kind") == "images":
+                    eff_strip = "off"
+                elif a.no_subtitle_strip or a.subtitle_strip == "off":
                     eff_strip = "off"
                 elif a.subtitle_strip == "on":
                     eff_strip = "on"
@@ -493,7 +594,7 @@ def main():
                     process_src,
                     Path(a.out),
                     max_frames=a.max_frames,
-                    min_gap=8.0,
+                    min_gap=None,
                     pct=90.0,
                     sample_fps=3.0,
                     dry=False,
@@ -502,6 +603,7 @@ def main():
                     snap_stable=not a.no_snap,
                     name_override=folder_name,
                     bili_view=bili_view,
+                    douyin_item=douyin_prefetched,
                     must_include=chapter_anchors,
                     subtitle_strip=eff_strip,
                     subtitle_segments=info.get("segments") or [],
@@ -571,6 +673,7 @@ def main():
                 "subtitle_source": info.get("sub_src") or "",
                 "subtitle_chars": len(info.get("transcript") or ""),
                 "video_kind": info.get("video_kind"),
+                "media_kind": info.get("media_kind") or "video",
                 "duration": info.get("duration"),
                 "chapters_count": len(info.get("chapters") or []),
                 "comments_count": len(info.get("comments") or []),
@@ -628,6 +731,7 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "subtitle_source": info.get("sub_src") or "",
         "subtitle_chars": len(info.get("transcript") or ""),
         "video_kind": info.get("video_kind"),
+        "media_kind": info.get("media_kind") or "video",
         "duration": info.get("duration"),
         "chapters_count": len(info.get("chapters") or []),
         "comments_count": len(info.get("comments") or []),

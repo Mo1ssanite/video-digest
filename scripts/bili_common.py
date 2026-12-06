@@ -884,6 +884,13 @@ def material_notice(ai_note="", source_kind="bilibili"):
             "平台接口返回的标题、UP、时长、简介与字幕"
             "（AI 字幕为平台自动转写，非人工校对）；原视频画面帧。"
         )
+    elif source_kind == "douyin":
+        raw_desc = (
+            "抖音分享页公开接口返回的标题/文案、作者、时长与互动数据；"
+            "原视频画面帧（无平台字幕时可结合画面硬字幕或可选 Whisper 核对）。"
+        )
+    elif source_kind == "douyin_images":
+        raw_desc = "抖音图文作品公开接口返回的文案、作者、互动数据与高清原图。"
     elif source_kind == "url":
         raw_desc = "视频站点返回的元数据与字幕（自动字幕未经人工校对）；原视频画面帧。"
     else:

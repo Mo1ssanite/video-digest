@@ -27,11 +27,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
 
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bili_common as bc
+import douyin_common as dc
 
 DEFAULT_OUT = Path(os.environ.get("VIDEO_DIGEST_OUT") or "./video-digest-out")
 
@@ -206,6 +208,85 @@ def bili_download_probe(stream_urls, dst, retries=3, timeout=180):
             log(f"      探路流失败（{attempt + 1}/{retries}），切换节点重试...")
             time.sleep(2.0 * (attempt + 1))
     raise RuntimeError(f"探路流下载失败（已试 {retries} 次）: {last}")
+
+
+# ---------- Douyin Path ----------
+
+def douyin_prepare(src, pre_item=None):
+    """Fetch Douyin metadata and (for video posts) probe low/high MP4 stream URLs."""
+    if isinstance(pre_item, tuple) and len(pre_item) == 2 and isinstance(pre_item[1], dict):
+        aweme_id, item = pre_item
+    else:
+        aweme_id, item = dc.fetch_douyin_item(src)
+
+    parsed = dc.parse_douyin_item(aweme_id, item)
+    if parsed["media_kind"] == "images":
+        return parsed
+
+    streams = dc.probe_douyin_streams(parsed)
+    api_dur = float(streams.get("duration") or 0.0)
+    real_dur = stream_duration(streams["high_url"], dc.ff_headers(), api_dur)
+    streams["duration_api"] = api_dur
+    streams["duration_stream"] = real_dur
+    streams["chapters"] = parsed.get("chapters") or []
+    streams["stats"] = parsed.get("stats") or {}
+    streams["url"] = parsed.get("url") or f"https://www.douyin.com/video/{aweme_id}"
+    return streams
+
+
+def douyin_download_probe(stream_urls, dst, retries=3, timeout=180):
+    """Download low-res Douyin probe MP4 directly via HTTP with failover."""
+    urls = [stream_urls] if isinstance(stream_urls, str) else [u for u in (stream_urls or []) if u]
+    if not urls:
+        raise RuntimeError("抖音探路流下载失败：没有可用流地址")
+
+    dst = Path(dst).with_suffix(".mp4")
+    last = ""
+    for attempt in range(max(1, retries)):
+        cur_url = urls[attempt % len(urls)]
+        _unlink_quiet(dst)
+        try:
+            req = urllib.request.Request(
+                cur_url,
+                headers={"User-Agent": dc.MOBILE_UA, "Referer": dc.REFERER},
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                ct = (resp.headers.get("Content-Type") or "").lower()
+                if "text/html" in ct:
+                    raise RuntimeError("返回非视频内容(text/html)")
+                with open(dst, "wb") as f:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+            if dst.exists() and dst.stat().st_size >= 10240:
+                return dst
+            last = "文件过小或为空"
+        except Exception as e:
+            last = str(e)[:200]
+        _unlink_quiet(dst)
+        if attempt < retries - 1:
+            log(f"      探路流失败（{attempt + 1}/{retries}），切换节点重试...")
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"抖音探路流下载失败（已试 {retries} 次）: {last}")
+
+
+def effective_min_gap(duration: float, min_gap=None, max_frames: int = 60) -> float:
+    """Compute effective minimum frame interval, tightening automatically for short videos (<60s)."""
+    dur = max(0.0, float(duration or 0.0))
+    span_cap = dur / max(1.0, float(max_frames or 1) * 1.2)
+    if min_gap is not None:
+        return max(1.0, min(float(min_gap), span_cap))
+    if dur <= 15.0:
+        cap, floor = 1.5, 0.8
+    elif dur <= 25.0:
+        cap, floor = 2.0, 1.0
+    elif dur <= 60.0:
+        cap, floor = 3.0, 1.0
+    else:
+        cap, floor = 8.0, 1.0
+    return max(floor, min(cap, span_cap))
 
 
 # ---------- Non-Bilibili URL Support (optional yt-dlp) ----------
@@ -576,7 +657,7 @@ def _detect_portrait(frames) -> bool:
     return False
 
 
-def build_contact_sheets(frames, outdir):
+def build_contact_sheets(frames, outdir, label_mode="time"):
     """
     Build contact sheets with automatic portrait/landscape cell layout and aspect-preserving padding.
     Returns (sheets, sheet_meta).
@@ -637,7 +718,10 @@ def build_contact_sheets(frames, outdir):
                 continue
             x, y = (idx % page_cols) * cell[0], (idx // page_cols) * cell[1]
             sheet.paste(tile, (x, y))
-            label = "%02d:%04.1f" % (int(t) // 60, t - (int(t) // 60) * 60)
+            if label_mode == "index":
+                label = "#%02d" % (gi + idx + 1)
+            else:
+                label = "%02d:%04.1f" % (int(t) // 60, t - (int(t) // 60) * 60)
             l_bb, t_bb, r_bb, b_bb = draw.textbbox((0, 0), label, font=font)
             tw, th = r_bb - l_bb, b_bb - t_bb
             bx1 = x + cell[0] - margin
@@ -965,7 +1049,7 @@ def process(
     src,
     outroot,
     max_frames=60,
-    min_gap=8.0,
+    min_gap=None,
     pct=90.0,
     sample_fps=3.0,
     dry=False,
@@ -974,6 +1058,7 @@ def process(
     snap_stable=True,
     name_override=None,
     bili_view=None,
+    douyin_item=None,
     must_include=None,
     subtitle_strip="off",
     subtitle_segments=None,
@@ -981,12 +1066,121 @@ def process(
 ):
     tmpdir = None
     bili = None
+    dy = None
     name = None
     outroot = Path(outroot)
 
     try:
-        bc.require_ffmpeg(need_ffprobe=True)
-        if is_bili(src):
+        if dc.is_douyin(src):
+            log("[1/4] 抖音：获取作品元数据...")
+            dy = douyin_prepare(src, pre_item=douyin_item)
+            name = name_override or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
+            if dy.get("media_kind") == "images":
+                meta = {
+                    "width": int(dy.get("width") or 0),
+                    "height": int(dy.get("height") or 0),
+                    "fps": 0.0,
+                    "duration": 0.0,
+                }
+                log(f"      {dy['title']}（图文 {len(dy.get('images') or [])} 张）")
+                if not force and bc.frames_done(outroot / name):
+                    log(f"      [跳过] 已有图文画面: {outroot / name}（--force 重跑）")
+                    prev_frames, prev_sheets, prev_layout = [], [], {}
+                    prev_meta = outroot / name / "meta.json"
+                    if prev_meta.exists():
+                        try:
+                            j = json.loads(prev_meta.read_text(encoding="utf-8"))
+                            prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
+                            prev_sheets = j.get("contact_sheets") or []
+                            prev_layout = j.get("sheet_layout") or {}
+                        except Exception as e:
+                            log(f"      跳过时读旧 meta 失败: {e}")
+                    return {
+                        "meta": meta, "name": name, "points": [],
+                        "frames": prev_frames, "contact_sheets": prev_sheets,
+                        "sheet_layout": prev_layout, "subtitle_strips": [],
+                        "hard_sub_detection": None, "media_kind": "images",
+                        "video_kind": "图文笔记", "skipped": True,
+                    }
+                if dry:
+                    log("[2/4] --dry，不下载图片")
+                    return {
+                        "meta": meta, "points": [], "frames": [], "name": name,
+                        "sheet_layout": {}, "media_kind": "images", "video_kind": "图文笔记",
+                    }
+                outdir = outroot / name
+                log(f"[2/4] 下载高清原图（共 {len(dy.get('images') or [])} 张，无需 ffmpeg）...")
+                t0 = time.time()
+                frames = dc.download_douyin_images(dy.get("images") or [], outdir / "frames")
+                sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", label_mode="index")
+                if sheets:
+                    orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
+                    log(f"      联系表 {len(sheets)} 张（{sheet_meta.get('cols')}×{sheet_meta.get('rows')} {orient}，按序号）")
+                info = {
+                    "source": str(src),
+                    "name": name,
+                    "media_kind": "images",
+                    "probe": meta,
+                    "douyin": {
+                        "aweme_id": dy["aweme_id"],
+                        "title": dy["title"],
+                        "author": dy.get("author") or "",
+                        "media_kind": "images",
+                        "image_count": len(frames),
+                    },
+                    "video_kind": "图文笔记",
+                    "avg_change_area": 0.0,
+                    "params": {},
+                    "points": [],
+                    "contact_sheets": sheets,
+                    "sheet_layout": sheet_meta,
+                    "subtitle_strips": [],
+                    "hard_sub_detection": None,
+                    "frames": [{"t": t, "file": f, "representative": True} for t, f in frames],
+                }
+                outdir.mkdir(parents=True, exist_ok=True)
+                bc.atomic_write(outdir / "meta.json", json.dumps(info, ensure_ascii=False, indent=2))
+                log(f"      完成: {len(frames)} 张原图（用时 {time.time() - t0:.1f}s）→ {outdir}")
+                return info
+
+            bc.require_ffmpeg(need_ffprobe=True)
+            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0)
+            meta = {
+                "width": dy["width"], "height": dy["height"],
+                "fps": 0.0, "duration": round(real_dur, 3),
+            }
+            log(f"      {dy['title']}")
+            log(f"      探路 {dy['low_q']} / 取帧 {dy['high_q']} {dy.get('codec') or ''}".rstrip())
+            if not force and bc.frames_done(outroot / name):
+                log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
+                prev_frames, prev_sheets, prev_layout = [], [], {}
+                prev_strips, prev_det = [], None
+                prev_meta = outroot / name / "meta.json"
+                if prev_meta.exists():
+                    try:
+                        j = json.loads(prev_meta.read_text(encoding="utf-8"))
+                        prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
+                        prev_sheets = j.get("contact_sheets") or []
+                        prev_layout = j.get("sheet_layout") or {}
+                        prev_strips = j.get("subtitle_strips") or []
+                        prev_det = j.get("hard_sub_detection")
+                    except Exception as e:
+                        log(f"      跳过时读旧 meta 失败: {e}")
+                return {
+                    "meta": meta, "name": name, "points": [],
+                    "frames": prev_frames, "contact_sheets": prev_sheets,
+                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
+                    "hard_sub_detection": prev_det, "media_kind": "video", "skipped": True,
+                }
+            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_"))
+            log(f"      下探路流（{dy['low_q']} 整段）...")
+            t0 = time.time()
+            probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4")
+            size_mb = probe_file.stat().st_size / 1024 / 1024
+            log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+
+        elif is_bili(src):
+            bc.require_ffmpeg(need_ffprobe=True)
             log("[1/4] B站：取元数据与流地址...")
             bili = bili_prepare(src, view=bili_view)
             name = name_override or bc.out_name(bili["bvid"], bili["title"], page=bili["page"])
@@ -1029,6 +1223,7 @@ def process(
             log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
 
         elif is_url(src):
+            bc.require_ffmpeg(need_ffprobe=True)
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
             url_meta = {} if name_override else ytdlp_meta(src)
             name = name_override or url_folder_name(src, url_meta)
@@ -1062,6 +1257,7 @@ def process(
             if not meta or not meta.get("duration"):
                 raise RuntimeError(f"读不出视频元数据: {probe_file}")
         else:
+            bc.require_ffmpeg(need_ffprobe=True)
             probe_file = Path(src)
             if not probe_file.exists():
                 raise RuntimeError(f"文件不存在: {src}")
@@ -1070,10 +1266,12 @@ def process(
             if not meta or not meta.get("duration"):
                 raise RuntimeError(f"读不出视频元数据: {probe_file}")
 
-        if not bili:
-            log(f"[2/4] 元数据: {meta.get('width')}x{meta.get('height')} {meta.get('fps')}fps {meta['duration']}s")
-        else:
+        if bili:
             log(f"[2/4] 元数据: {meta['duration']}s")
+        elif dy:
+            log(f"[2/4] 元数据: {dy['width']}x{dy['height']} {meta['duration']}s")
+        else:
+            log(f"[2/4] 元数据: {meta.get('width')}x{meta.get('height')} {meta.get('fps')}fps {meta['duration']}s")
 
         log(f"[3/4] 分块变化扫描（{sample_fps}fps 采样）...")
         t0 = time.time()
@@ -1088,7 +1286,7 @@ def process(
         cover_ratio = 0.5 if kind == "实拍/剪辑" else 0.4
         dedupe_thr = 1.5
         eff_max = max_frames
-        eff_gap = max(1.0, min(min_gap, meta["duration"] / max(1.0, max_frames * 1.2)))
+        eff_gap = effective_min_gap(meta["duration"], min_gap=min_gap, max_frames=eff_max)
         log(f"      类型：{kind}（整幅变化占比 {avg_area:.0%}）"
             f" → 预算 {eff_max} 帧，覆盖比 {cover_ratio:.0%}，最小间隔 {eff_gap:.1f}s")
 
@@ -1105,9 +1303,12 @@ def process(
             " ..." if len(points) > 12 else "",
         ))
 
-        real_dur = float(
-            (bili.get("duration_stream") or bili.get("duration")) if bili else meta.get("duration") or 0
-        )
+        if bili:
+            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
+        elif dy:
+            real_dur = float(dy.get("duration_stream") or dy.get("duration") or meta.get("duration") or 0)
+        else:
+            real_dur = float(meta.get("duration") or 0)
         if real_dur > 0.2:
             limit = real_dur - 0.15
             clamped = sorted(set(round(min(t, limit), 2) for t in points if t <= real_dur))
@@ -1134,6 +1335,22 @@ def process(
                 headers=bc.ff_headers(_cookie()),
                 gap=gap,
             )
+            log(f"      用时 {time.time() - t0:.1f}s")
+        elif dy:
+            if dy.get("same_stream"):
+                log(f"[4/4] 探路流与最高画质同源（{dy['high_q']}），直接本地截帧（零额外流量）...")
+                t0 = time.time()
+                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
+            else:
+                log(f"[4/4] 按需取帧（对着 {dy['high_q']} 流逐个 seek，不下载整段）...")
+                t0 = time.time()
+                frames = grab_frames(
+                    points, outdir / "frames",
+                    stream_url=dy["high_url"],
+                    backup_urls=dy.get("high_urls"),
+                    headers=dc.ff_headers(),
+                    gap=gap,
+                )
             log(f"      用时 {time.time() - t0:.1f}s")
         else:
             if is_url(src):
@@ -1180,11 +1397,16 @@ def process(
         info = {
             "source": str(src),
             "name": name,
+            "media_kind": "video",
             "probe": meta,
             "bili": {
                 k: bili[k]
                 for k in ("bvid", "page", "part", "total_pages", "cid", "title", "low_q", "high_q", "codec")
             } if bili else None,
+            "douyin": {
+                k: dy[k]
+                for k in ("aweme_id", "title", "author", "media_kind", "low_q", "high_q", "codec", "same_stream")
+            } if dy else None,
             "video_kind": kind,
             "avg_change_area": round(avg_area, 3),
             "params": {
@@ -1371,12 +1593,20 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
     outroot = Path(outroot)
     try:
         bili = None
+        dy = None
         src_path = None
         if is_bili(src):
             log("[1/2] B站：取元数据与流地址（跳过探路流）...")
             bili = bili_prepare(src, view=bili_view)
             name = name_override or bc.out_name(bili["bvid"], bili["title"], page=bili.get("page", 1))
             real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
+        elif dc.is_douyin(src):
+            log("[1/2] 抖音：取元数据与流地址（跳过探路流）...")
+            dy = douyin_prepare(src)
+            if dy.get("media_kind") == "images":
+                raise RuntimeError("该抖音链接为图文作品，无需按时间点补抽视频帧")
+            name = name_override or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
+            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0)
         elif is_url(src):
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_at_"))
             url_meta = {} if name_override else ytdlp_meta(src)
@@ -1408,6 +1638,14 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
                 stream_url=bili["high_url"],
                 backup_urls=bili.get("high_urls"),
                 headers=bc.ff_headers(_cookie()),
+                gap=gap,
+            )
+        elif dy:
+            frames = grab_frames(
+                points, outdir / "frames",
+                stream_url=dy["high_url"],
+                backup_urls=dy.get("high_urls"),
+                headers=dc.ff_headers(),
                 gap=gap,
             )
         else:
@@ -1470,6 +1708,26 @@ def _resolve_archive_dir(src: str, outroot: Path) -> Path:
                         return d
                 except Exception:
                     pass
+        elif dc.is_douyin(clean):
+            dy_id = dc.extract_aweme_id_from_url(clean)
+            if not dy_id:
+                try:
+                    dy_id = dc.resolve_aweme_id(clean)
+                except Exception:
+                    dy_id = ""
+            if dy_id:
+                for d in candidates:
+                    if d.name.startswith(f"dy_{dy_id}_") or d.name == f"dy_{dy_id}":
+                        return d
+                for d in candidates:
+                    try:
+                        mj = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                        info_d = mj.get("info") or {}
+                        dy_d = mj.get("douyin") or {}
+                        if str(info_d.get("aweme_id") or dy_d.get("aweme_id") or "") == dy_id:
+                            return d
+                    except Exception:
+                        pass
         else:
             stem_name = bc.out_name("", Path(clean).stem)
             for d in candidates:
@@ -1720,7 +1978,7 @@ def main():
     ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find）")
     ap.add_argument("-o", "--out", default=str(DEFAULT_OUT), help="输出根目录")
     ap.add_argument("--max-frames", type=int, default=60)
-    ap.add_argument("--min-gap", type=float, default=8.0)
+    ap.add_argument("--min-gap", type=float, default=None, help="最小帧间隔秒数（默认按片长自适应：长片 8s、短片 1.5~3s）")
     ap.add_argument("--pct", type=float, default=90.0)
     ap.add_argument("--fps", type=float, default=3.0, help="探路采样帧率")
     ap.add_argument("--gap", type=float, default=0.5, help="B站取帧间隔秒数")

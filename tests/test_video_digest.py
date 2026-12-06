@@ -25,6 +25,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 
 import bili_common as bc  # noqa: E402
 import bili_login as bl  # noqa: E402
+import douyin_common as dc  # noqa: E402
 import video_digest as vd  # noqa: E402
 import video_scene_frames as vsf  # noqa: E402
 
@@ -1445,6 +1446,365 @@ class TestFindCropVerification(VideoDigestTestBase):
                 self.assertIn("--no-subtitle-strip", md_text)
             else:
                 self.assertEqual(res_vd["subtitle_strips"], [])
+
+
+def _make_mock_mp4_header(width: int, height: int, rotate_90: bool = False, codec: bytes = b"avc1") -> bytes:
+    """Build a minimal binary blob containing valid tkhd + stsd MP4 boxes for unit testing."""
+    import struct
+
+    tkhd = bytearray(92)
+    tkhd[0:4] = struct.pack(">I", 92)
+    tkhd[4:8] = b"tkhd"
+    tkhd[8] = 0  # version 0
+    off = 8 + 4 + 20 + 16
+    if rotate_90:
+        # 90-degree rotation matrix -> matrix_a == 0, matrix_b != 0; swap width & height when encoded
+        struct.pack_into(">ii", tkhd, off, 0, 1 << 16)
+        enc_w, enc_h = height, width
+    else:
+        struct.pack_into(">ii", tkhd, off, 1 << 16, 0)
+        enc_w, enc_h = width, height
+    struct.pack_into(">II", tkhd, off + 36, enc_w << 16, enc_h << 16)
+
+    stsd = bytearray(24)
+    stsd[0:4] = struct.pack(">I", 24)
+    stsd[4:8] = b"stsd"
+    stsd[20:24] = codec
+    return b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + bytes(tkhd) + bytes(stsd)
+
+
+class TestDouyinSupport(VideoDigestTestBase):
+    def test_19_douyin_url_ttwid_router_and_mp4_header(self):
+        # 19a. URL & share-text recognition
+        for valid in (
+            "5.12 复制打开抖音，看看【测试作者】 #测试  https://v.douyin.com/MockCode123/ 04/21",
+            "https://v.douyin.com/MockCode123/",
+            "https://www.douyin.com/video/7000000000000000001?previous_page=main",
+            "https://www.iesdouyin.com/share/note/7000000000000000002/",
+            "https://www.douyin.com/discover?modal_id=7000000000000000003",
+        ):
+            self.assertTrue(dc.is_douyin(valid), msg=f"should match Douyin: {valid}")
+        for invalid in (
+            "https://www.bilibili.com/video/BV1xx411c7mD",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "./local_clip.mp4",
+        ):
+            self.assertFalse(dc.is_douyin(invalid), msg=f"should not match Douyin: {invalid}")
+
+        # 19b. Short URL redirect + ttwid retry + gzip _ROUTER_DATA parsing
+        class FakeDyResp:
+            def __init__(self, final_url, body_bytes=b"", headers_dict=None, set_cookies=()):
+                self._url = final_url
+                self._raw = body_bytes
+                self._headers = email.message.Message()
+                for k, v in (headers_dict or {}).items():
+                    self._headers.add_header(k, v)
+                for sc in set_cookies:
+                    self._headers.add_header("Set-Cookie", sc)
+
+            def geturl(self):
+                return self._url
+
+            @property
+            def headers(self):
+                return self._headers
+
+            def read(self, n=-1):
+                return self._raw if n < 0 else self._raw[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        seen_cookies = []
+        sample_router = {
+            "loaderData": {
+                "video_(id)/page": {
+                    "videoInfoRes": {
+                        "item_list": [{
+                            "aweme_id": "7000000000000000001",
+                            "desc": "测试抖音标题\n第二行简介",
+                            "create_time": 1700000000,
+                            "author": {"nickname": "测试号主"},
+                            "statistics": {"digg_count": 120, "comment_count": 15, "collect_count": 30, "share_count": 9},
+                            "chapter_list": [{"timestamp": 5, "desc": "开场"}],
+                            "video": {
+                                "duration": 18500,
+                                "width": 1080,
+                                "height": 1920,
+                                "play_addr": {
+                                    "uri": "v_mock_uri_1",
+                                    "url_list": ["https://aweme.snssdk.com/aweme/v1/playwm/?video_id=v_mock_uri_1"],
+                                },
+                            },
+                        }]
+                    }
+                }
+            }
+        }
+
+        def fake_urlopen(req, timeout=15):
+            u = req.full_url
+            if "v.douyin.com/" in u:
+                return FakeDyResp("https://www.iesdouyin.com/share/video/7000000000000000001/?from=share")
+            if "iesdouyin.com/share/video/" in u:
+                ck = req.headers.get("Cookie", "")
+                seen_cookies.append(ck)
+                if "ttwid=" not in ck:
+                    html1 = '<html><script>window._ROUTER_DATA = {"loaderData":{"video_(id)/page":{"isSSR":1}}}</script></html>'
+                    return FakeDyResp(
+                        u,
+                        gzip.compress(html1.encode("utf-8")),
+                        headers_dict={"Content-Encoding": "gzip"},
+                        set_cookies=["ttwid=MOCK_TTWID_VAL; Path=/"],
+                    )
+                html2 = f"<html><script>window._ROUTER_DATA = {json.dumps(sample_router, ensure_ascii=False)}</script></html>"
+                return FakeDyResp(
+                    u,
+                    gzip.compress(html2.encode("utf-8")),
+                    headers_dict={"Content-Encoding": "gzip"},
+                )
+            raise AssertionError(f"unexpected url: {u}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            aid, item = dc.fetch_douyin_item("看这个 https://v.douyin.com/MockCode123/")
+        self.assertEqual(aid, "7000000000000000001")
+        self.assertEqual(len(seen_cookies), 2)
+        self.assertIn("ttwid=MOCK_TTWID_VAL", seen_cookies[1])
+        parsed = dc.parse_douyin_item(aid, item)
+        self.assertEqual(parsed["title"], "测试抖音标题")
+        self.assertEqual(parsed["author"], "测试号主")
+        self.assertEqual(parsed["duration"], 18.5)
+        self.assertEqual(parsed["stats"]["likes"], 120)
+        self.assertEqual(parsed["chapters"], [{"from": 5.0, "title": "开场"}])
+        self.assertEqual(parsed["fallback_play_urls"], ["https://aweme.snssdk.com/aweme/v1/play/?video_id=v_mock_uri_1"])
+
+        # 19c. Private / deleted filter_list raises permanent DouyinError
+        priv_router = {
+            "loaderData": {
+                "video_(id)/page": {
+                    "videoInfoRes": {
+                        "item_list": [],
+                        "filter_list": [{"detail_msg": "该作品已设为私密"}],
+                    }
+                }
+            }
+        }
+        priv_html = f"<html><script>window._ROUTER_DATA = {json.dumps(priv_router, ensure_ascii=False)}</script></html>".encode("utf-8")
+        with mock.patch("urllib.request.urlopen", return_value=FakeDyResp("https://www.iesdouyin.com/share/video/7000000000000000001/", priv_html)):
+            with self.assertRaises(dc.DouyinError) as ctx:
+                dc.fetch_douyin_item("https://www.douyin.com/video/7000000000000000001")
+        self.assertTrue(ctx.exception.permanent)
+        self.assertIn("私密", str(ctx.exception))
+
+        # 19d. probe_mp4_header parses landscape h264 and rotated portrait h265
+        self.assertEqual(dc.probe_mp4_header(_make_mock_mp4_header(1920, 1080, False, b"avc1")), (1920, 1080, "h264"))
+        self.assertEqual(dc.probe_mp4_header(_make_mock_mp4_header(1080, 1920, True, b"hvc1")), (1080, 1920, "h265"))
+
+    def test_20_douyin_stream_probe_dedupe_timeout_and_short_gap(self):
+        class FakeRangeResp:
+            def __init__(self, final_url, body, total_size):
+                self._url = final_url
+                self._raw = body
+                self.status = 206
+                self._headers = email.message.Message()
+                self._headers.add_header("Content-Type", "video/mp4")
+                self._headers.add_header("Content-Range", f"bytes 0-{len(body) - 1}/{total_size}")
+
+            def geturl(self):
+                return self._url
+
+            @property
+            def headers(self):
+                return self._headers
+
+            def read(self, n=-1):
+                return self._raw if n < 0 else self._raw[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        parsed = {
+            "aweme_id": "7000000000000000001",
+            "title": "竖屏测试",
+            "author": "作者",
+            "duration": 10.0,
+            "width": 2160,
+            "height": 3840,
+            "video_uri": "v_uri_test",
+            "fallback_play_urls": ["https://fallback.example/play.mp4"],
+        }
+
+        requested_ratios = []
+
+        def fake_range_probe(req, timeout=10):
+            u = req.full_url
+            requested_ratios.append(u)
+            if "ratio=720p" in u:
+                raise TimeoutError("timed out")
+            if "ratio=540p" in u:
+                return FakeRangeResp("https://cdn.example/540.mp4", _make_mock_mp4_header(540, 960), 2400000)
+            if "ratio=1080p" in u:
+                return FakeRangeResp("https://cdn.example/1080.mp4", _make_mock_mp4_header(1080, 1920), 3100000)
+            raise AssertionError(f"unexpected probe url (default should not be called): {u}")
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_range_probe):
+            res = dc.probe_douyin_streams(parsed)
+
+        self.assertEqual(res["low_q"], "540x960")
+        self.assertEqual(res["high_q"], "1080x1920")
+        self.assertFalse(res["same_stream"])
+        self.assertTrue(res["low_url"].startswith("https://cdn.example/540.mp4"))
+        self.assertTrue(res["high_url"].startswith("https://cdn.example/1080.mp4"))
+        self.assertFalse(any("ratio=default" in u for u in requested_ratios))
+
+        # Dedupe when 540p and 1080p resolve to identical file size -> same_stream=True
+        def fake_same_size(req, timeout=10):
+            return FakeRangeResp("https://cdn.example/only.mp4", _make_mock_mp4_header(720, 1280), 2100000)
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_same_size):
+            res_same = dc.probe_douyin_streams(parsed)
+        self.assertTrue(res_same["same_stream"])
+
+        # Short-video adaptive min_gap vs explicit min_gap
+        self.assertLessEqual(vsf.effective_min_gap(6.6, min_gap=None, max_frames=40), 1.5)
+        self.assertLessEqual(vsf.effective_min_gap(35.0, min_gap=None, max_frames=40), 3.0)
+        self.assertGreater(vsf.effective_min_gap(600.0, min_gap=None, max_frames=40), 5.0)
+        self.assertEqual(vsf.effective_min_gap(600.0, min_gap=8.0, max_frames=40), 8.0)
+
+    def test_21_douyin_video_and_images_end_to_end_offline(self):
+        # 21a. Image post end-to-end without ffmpeg installed
+        fake_images_item = {
+            "aweme_id": "7000000000000000010",
+            "desc": "图文测试标题\n详细图文正文说明",
+            "author": {"nickname": "图文作者"},
+            "statistics": {"digg_count": 55, "comment_count": 6, "collect_count": 12, "share_count": 2},
+            "images": [
+                {"width": 720, "height": 960, "url_list": ["https://img.example/1.jpeg"]},
+                {"width": 720, "height": 960, "url_list": ["https://img.example/2.jpeg"]},
+                {"width": 720, "height": 960, "url_list": ["https://img.example/3.jpeg"]},
+            ],
+        }
+        buf_img = io.BytesIO()
+        Image.new("RGB", (180, 240), (90, 120, 180)).save(buf_img, "JPEG")
+        jpeg_bytes = buf_img.getvalue()
+
+        class FakeImgResp:
+            def read(self):
+                return jpeg_bytes
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        out_buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg", side_effect=RuntimeError("no ffmpeg")), \
+             mock.patch("douyin_common.fetch_douyin_item", return_value=("7000000000000000010", fake_images_item)), \
+             mock.patch("urllib.request.urlopen", return_value=FakeImgResp()), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "看图文 https://v.douyin.com/MockImg01/", "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(out_buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vd.main()
+
+        self.assertEqual(rc, 0)
+        res = json.loads(out_buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["media_kind"], "images")
+        self.assertEqual(res["frame_count"], 3)
+        self.assertTrue(res["contact_sheets"])
+        self.assertTrue(Path(res["contact_sheets"][0]).is_file())
+        md_txt = Path(res["index_md"]).read_text(encoding="utf-8")
+        self.assertIn("- 作者：图文作者", md_txt)
+        self.assertIn("- 类型：图文（3 张）", md_txt)
+        self.assertIn("每格标序号", md_txt)
+        self.assertIn("`#01` img_01.jpg", md_txt)
+        self.assertEqual(bc.verify_archive(res["out_dir"], md_path=res["index_md"]), [])
+
+        # 21b. Video post passes subtitle_strip="auto" and short adaptive min_gap
+        fake_vid_item = {
+            "aweme_id": "7000000000000000020",
+            "desc": "短视频标题",
+            "author": {"nickname": "视频作者"},
+            "statistics": {"digg_count": 321, "comment_count": 10, "collect_count": 5, "share_count": 1},
+            "video": {"duration": 9000, "width": 1080, "height": 1920, "play_addr": {"uri": "v_u20", "url_list": []}},
+        }
+
+        def fake_dy_proc(src, outroot, **kw):
+            d = Path(outroot) / kw["name_override"]
+            (d / "frames").mkdir(parents=True, exist_ok=True)
+            jf = d / "frames" / "f00002.00s.jpg"
+            Image.new("RGB", (180, 320), (40, 60, 80)).save(jf)
+            return {
+                "name": kw["name_override"],
+                "points": [2.0],
+                "contact_sheets": [],
+                "sheet_layout": {"orientation": "portrait", "cols": 1, "rows": 1, "cell": [540, 960]},
+                "subtitle_strips": [],
+                "hard_sub_detection": {"detected": False},
+                "video_kind": "实拍/剪辑",
+                "frames": [{"t": 2.0, "file": str(jf), "representative": True}],
+                "subtitle_strip_arg": kw.get("subtitle_strip"),
+                "min_gap_arg": kw.get("min_gap"),
+            }
+
+        buf_v = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("douyin_common.fetch_douyin_item", return_value=("7000000000000000020", fake_vid_item)), \
+             mock.patch("video_scene_frames.process", side_effect=fake_dy_proc) as m_proc, \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://www.douyin.com/video/7000000000000000020", "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_v), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_v = vd.main()
+        self.assertEqual(rc_v, 0)
+        res_v = json.loads(buf_v.getvalue().strip())
+        self.assertTrue(res_v["ok"])
+        self.assertTrue(res_v["name"].startswith("dy_7000000000000000020_"))
+        self.assertEqual(m_proc.call_args.kwargs.get("subtitle_strip"), "auto")
+        self.assertIsNone(m_proc.call_args.kwargs.get("min_gap"))
+        md_v = Path(res_v["index_md"]).read_text(encoding="utf-8")
+        self.assertIn("- 作者：视频作者", md_v)
+        self.assertIn("👍 321", md_v)
+
+        # 21c. Temporary DouyinError falls back to yt-dlp; permanent DouyinError stops immediately
+        fb_buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("douyin_common.fetch_douyin_item", side_effect=dc.DouyinError("分享页暂时异常", permanent=False)), \
+             mock.patch("video_scene_frames.ytdlp_meta", return_value={"id": "fb1", "title": "兜底视频", "duration": 10}) as m_yt, \
+             mock.patch("video_digest.fetch_ytdlp_subtitles", return_value=("", "无字幕", "", [])), \
+             mock.patch("video_scene_frames.fetch_url"), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://v.douyin.com/MockFb01/", "--no-frames", "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(fb_buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_fb = vd.main()
+        self.assertEqual(rc_fb, 0)
+        self.assertEqual(m_yt.call_count, 1)
+
+        perm_buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("douyin_common.fetch_douyin_item", side_effect=dc.DouyinError("该作品已设为私密", permanent=True)), \
+             mock.patch("video_scene_frames.ytdlp_meta") as m_yt_no, \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://v.douyin.com/MockPriv/", "--no-frames", "-o", str(self.out_dir), "--json",
+             ]), \
+             contextlib.redirect_stdout(perm_buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_perm = vd.main()
+        self.assertEqual(rc_perm, 1)
+        self.assertEqual(m_yt_no.call_count, 0)
+        self.assertIn("私密", json.loads(perm_buf.getvalue().strip())["error"])
 
 
 if __name__ == "__main__":

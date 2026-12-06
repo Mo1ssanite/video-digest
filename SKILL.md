@@ -2,7 +2,7 @@
 name: video-digest
 description: |
   让 AI Agent 真正「看懂」视频：提取元数据 + 平台字幕 + 关键画面帧与自适应横竖屏联系表，输出结构化 Markdown 档案与 JSON 路径清单。
-  支持 B 站（含 ?p=N 分集，360p 探路 + 1080p 按需 Range 取帧，不下整段）、本地视频、以及其他视频站点（需 yt-dlp）。
+  支持 B 站（含 ?p=N 分集，360p 探路 + 1080p 按需 Range 取帧）、抖音（免登录支持分享口令 / v.douyin.com / 视频双流 / 图文笔记免 ffmpeg）、本地视频、以及其他视频站点（需 yt-dlp）。
   默认免转录、免登录即可运行公开视频：优先读平台字幕与画面内嵌硬字幕；扫码登录可解锁 B 站 AI 字幕与 1080p 流。
   Triggers: 看这条视频, 看视频, 视频档案, 这条视频讲了什么, 视频总结, 抽帧, 画面帧,
   视频截图, 关键帧, 联系表, 字幕提取, video digest, analyze video, watch video
@@ -47,11 +47,12 @@ description: |
    ```bash
    python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx?p=2" --json
    ```
-   本地视频或其它平台链接：
+   本地视频、抖音（支持视频与图文笔记，其中图文无需 `ffmpeg`）或其它平台链接：
    ```bash
+   python scripts/video_digest.py "https://v.douyin.com/Example123/" --json
    python scripts/video_digest.py "/path/to/video.mp4" --json
    ```
-   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频链接。
+   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频/图文链接；1 分钟以内短视频会自动收紧默认抽帧最小间隔，避免漏帧。
    可用 `-o <输出根目录>` 或环境变量 `VIDEO_DIGEST_OUT` 指定输出位置（默认 `./video-digest-out`）。
 
 2. **解析 stdout JSON**：

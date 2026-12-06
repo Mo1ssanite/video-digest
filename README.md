@@ -2,9 +2,9 @@
 
 # video-digest
 
-通用 Agent Skill & CLI：直接丢进 B 站链接，不下载整片、不绑死特定客户端、默认免本地转录，更好地兼顾信息准确度、本机性能、省流与省 Token。
+通用 Agent Skill & CLI：直接丢进 B 站、抖音或本地视频链接，不下载整片、不绑死特定客户端、默认免本地转录，更好地兼顾信息准确度、本机性能、省流与省 Token。
 
-*Lightweight video-reading Agent Skill & CLI for Bilibili, web links, and local videos.*
+*Lightweight video-reading Agent Skill & CLI for Bilibili, Douyin, web links, and local videos.*
 
 [![CI](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml/badge.svg)](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -40,6 +40,7 @@
 | 视频来源 | 开箱默认能力 | 可选增强 |
 | :--- | :--- | :--- |
 | **B 站**（普通链 / `b23.tv` / `?p=N`） | 免登录抽帧 + 章节目录 + 官方 AI 总结 + 置顶/热评 + 公开字幕 | 扫码登录解锁 B 站 AI 字幕与稳定 1080p 流 |
+| **抖音**（分享口令 / `v.douyin.com` / 视频 / 图文笔记） | 免登录直连解析（无额外依赖）：视频 `540p` 探路 + `1080p` 按需 Range 截帧（短片自动收紧间隔，含底部硬字幕条带探测）；图文免 `ffmpeg` 直接拼联系表；私密/删除作品直接报错，不绕过风控验证 | 无字幕视频如需全片逐字转写可加 `--whisper` |
 | **本地视频**（`.mp4` 等常见格式） | 直接场景抽帧 + 自动横竖屏联系表 | `--whisper` 本地语音转录（保留时间轴） |
 | **其他网站**（YouTube 等） | 安装可选 `yt-dlp` 后自动拉取真实标题、站内 VTT/SRT 字幕与抽帧 | `--whisper` 兜底转录 |
 
@@ -176,9 +177,10 @@ export BILIBILI_COOKIE="SESSDATA=xxx; bili_jct=xxx"
 ### 常用命令
 
 ```bash
-# 1. 生成完整档案（B 站普通链 / 短链 b23.tv / 整段分享口令 / 分集 ?p=N / 本地视频 / 外链）
+# 1. 生成完整档案（B 站普通链 / b23.tv / ?p=N / 抖音分享口令或短链 / 本地视频 / 外链）
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD"
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
+python scripts/video_digest.py "复制打开抖音，看看【示例作品】 https://v.douyin.com/Example123/" --json
 python scripts/video_digest.py "./demo.mp4"
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD" --json
 
