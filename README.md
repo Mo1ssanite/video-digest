@@ -6,6 +6,7 @@
 
 *Lightweight video-reading Agent Skill & CLI for Bilibili, web links, and local videos.*
 
+[![CI](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml/badge.svg)](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 ![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-black?style=flat-square)
@@ -30,7 +31,7 @@
 | **链接直达、极省流量** | 直接输入 B 站链接（无需提前下载整片，也无需挂着屏幕实时陪看），仅拉极小 360p 探路流扫描变化点，再对选中时刻按需 Range 截取 1080p 单帧 | 不拖几十上百 MB 高清整片，大幅省带宽、省硬盘 |
 | **几乎不占本机性能** | 看 B 站多数情况直取平台 CC / AI 字幕 + 关键帧硬字幕校对，默认无需本地跑 Whisper / OCR，也不依赖 ImageMagick 等重型组件 | 不吃显存、不拉满 CPU / 内存，普通轻薄本无感运行（无字幕时才可选 `--whisper`） |
 | **省看图 Token 兼顾准确度** | 8×8 分块抓 PPT 圈画 / 弹窗 + 稳态帧对齐避糊帧 + 6 帧去重 + 自动横竖屏联系表（横屏 ≤ `3×3` / 竖屏 ≤ `3×2`，尾页收缩） | 几张联系表看完一整条视频，减少纯字幕专有名词错字；小字再用 `--at` 按秒补帧 |
-| **B 站全栈信息 & 扫码即用** | 支持普通链 / 短链 / `?p=N` 分集 / WBI / 匿名 `buvid` / CDN 容灾，自动收齐章节（锁进必抽帧）、官方 AI 总结（单独标注）与置顶热评 | 公开视频免登录直接跑；需 AI 字幕与稳定 1080p 时手机扫码一次即复用，免翻 Cookie |
+| **B 站全栈信息 & 扫码即用** | 支持普通链 / 短链 / 整段分享口令 / `?p=N` 分集 / WBI / 匿名 `buvid` / 节点避让 PCDN 容灾，自动收齐章节（锁进必抽帧）、官方 AI 总结（单独标注）与置顶热评 | 公开视频免登录直接跑；扫码一次自动落盘指纹并按需续期，免翻 Cookie |
 | **跨 Agent 通用、零门槛装配** | 纯 `SKILL.md` + 轻量 Python CLI（仅 `ffmpeg` + 3 个小包），不绑定特定桌面客户端，无需悬浮窗或录屏权限 | 兼容主流 Agent，直接丢仓库链接即可按「Agent 看这里」自动装好 |
 | **主攻 B 站，兼顾多源** | 本地视频开箱即用，YouTube 等其他网站通过可选 `yt-dlp` 自动拉取真实标题与 VTT/SRT 字幕 | 一套轻工具覆盖日常多数看视频场景 |
 
@@ -135,12 +136,17 @@ video-digest-out/
 # 终端交互式扫码（显示二维码并生成临时图片，扫完自动落盘并清理图片）
 python scripts/bili_login.py
 
-# 检查当前登录状态
+# 检查当前登录状态（加 --diagnose 可同时诊断指纹与字幕接口探测）
 python scripts/bili_login.py --check
+python scripts/bili_login.py --check --diagnose
+
+# 按 B 站官方协议续期 Cookie（免重新扫码）
+python scripts/bili_login.py --refresh
 ```
 
 - 凭证自动保存至 `~/.bilibili-cli/credential.json`（可用 `BILIBILI_CRED_PATH` 覆盖），**扫码时会自动补齐并落盘 `buvid3 / buvid4 / b_nut` 设备指纹**，**全程不在终端输出任何 Cookie 密钥**。
-- **Agent 非阻塞模式**：支持 `--check --json` → `--start --json`（返回二维码图片路径与 `qrcode_key`；纯文本终端环境可加 `--ascii` 将二维码输出到 `stderr`）→ `--poll <key> --json` 完成登录。
+- **自动按需续期**：使用 `video_digest.py` / `video_scene_frames.py` 时，会以 24 小时节流检查本地凭证并在需要时零依赖自动续期（免重复扫码；如需关闭可设环境变量 `VIDEO_DIGEST_NO_AUTO_REFRESH=1`）。
+- **Agent 非阻塞模式**：支持 `--check --json`（可加 `--diagnose`）→ `--start --json`（返回二维码图片路径与 `qrcode_key`；纯文本终端环境可加 `--ascii` 将二维码输出到 `stderr`）→ `--poll <key> --json` 完成登录，以及 `--refresh --json` 手动续期。
 
 <details>
 <summary>服务器 / 容器等无交互环境：环境变量或手动 JSON 凭证</summary>
@@ -170,7 +176,7 @@ export BILIBILI_COOKIE="SESSDATA=xxx; bili_jct=xxx"
 ### 常用命令
 
 ```bash
-# 1. 生成完整档案（B 站普通链 / 短链 b23.tv / 分集 ?p=N / 本地视频 / 外链）
+# 1. 生成完整档案（B 站普通链 / 短链 b23.tv / 整段分享口令 / 分集 ?p=N / 本地视频 / 外链）
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD"
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 python scripts/video_digest.py "./demo.mp4"

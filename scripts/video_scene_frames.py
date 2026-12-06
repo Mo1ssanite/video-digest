@@ -45,9 +45,15 @@ def log(msg):
 
 
 def _cookie():
-    """Lazy-load optional Bilibili cookie; auto-fill buvid3/buvid4/b_nut via /spi if missing."""
+    """Lazy-load optional Bilibili cookie; auto-refresh if needed (24h throttle) and fill buvid3."""
     global _COOKIE
     if _COOKIE is None:
+        if not os.environ.get("BILIBILI_COOKIE", "").strip():
+            try:
+                import bili_login as bl
+                bl.maybe_auto_refresh(log_fn=log)
+            except Exception:
+                pass
         _, ck = bc.load_cred_optional()
         _COOKIE = bc.ensure_anon_cookie(ck)
     return _COOKIE
@@ -996,12 +1002,13 @@ def main():
     prev_log_mode = _LOG_TO_STDERR
     _LOG_TO_STDERR = bool(a.json)
     try:
+        src = bc.extract_source(a.source)
         if a.at is not None:
             try:
                 ts = parse_timestamps(a.at)
             except ValueError as e:
                 raise RuntimeError(str(e))
-            res = grab_at(a.source, Path(a.out), ts, gap=a.gap)
+            res = grab_at(src, Path(a.out), ts, gap=a.gap)
             if a.json:
                 print(json.dumps({
                     "ok": True,
@@ -1016,7 +1023,7 @@ def main():
             return 0
 
         info = process(
-            a.source,
+            src,
             Path(a.out),
             max_frames=a.max_frames,
             min_gap=a.min_gap,

@@ -339,7 +339,7 @@ def main():
     vsf._LOG_TO_STDERR = bool(a.json)
 
     t0 = time.time()
-    src = a.source
+    src = bc.extract_source(a.source)
     tmp = None
 
     log("=" * 56)
@@ -352,6 +352,12 @@ def main():
         bili_view = None
         is_anonymous_bili = False
         if vsf.is_bili(src):
+            if not os.environ.get("BILIBILI_COOKIE", "").strip():
+                try:
+                    import bili_login as bl
+                    bl.maybe_auto_refresh(log_fn=log)
+                except Exception:
+                    pass
             _, raw_cookie = bc.load_cred_optional()
             is_anonymous_bili = not bool(raw_cookie)
             effective_cookie = bc.ensure_anon_cookie(raw_cookie)

@@ -72,6 +72,40 @@ def is_bili(s):
     return bool(re.search(r"bilibili\.com|b23\.tv", str(s), re.I))
 
 
+_URL_EXTRACT_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)
+
+
+def extract_source(raw: str) -> str:
+    """Extract clean URL from App share text while preserving existing local paths and bare BV IDs."""
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if os.path.exists(s):
+        return s
+    if is_url(s) and not re.search(r"\s", s):
+        return s
+    m = _URL_EXTRACT_RE.search(s)
+    if not m:
+        return s
+    u = m.group(0)
+    while u:
+        ch = u[-1]
+        if ch in ".,;:!?\'\"。！？、)]）】」》":
+            if ch in (")", "]"):
+                pair = "(" if ch == ")" else "["
+                if u.count(pair) >= u.count(ch):
+                    break
+            u = u[:-1]
+            continue
+        if ch == "}":
+            if u.count("{") >= u.count("}"):
+                break
+            u = u[:-1]
+            continue
+        break
+    return u or s
+
+
 def jitter(lo=0.8, hi=2.0):
     time.sleep(random.uniform(lo, hi))
 
@@ -376,7 +410,7 @@ def normalize_frames(frames, representative_only=True):
 
 def parse_bili_ref(src):
     """Extract (bvid, page) from a Bilibili URL or BV string; resolves b23.tv redirects."""
-    s = str(src or "").strip()
+    s = extract_source(src)
     if "b23.tv" in s.lower():
         try:
             req = urllib.request.Request(s, headers={"User-Agent": UA})
@@ -473,8 +507,27 @@ def get_view_or_raise(bvid, cookie=""):
 
 # ---------- DASH Streams ----------
 
+def _cdn_priority(url: str) -> int:
+    """Rank Bilibili CDN URLs: 0=official upos/mirror, 1=normal, 2=slow PCDN fallback."""
+    host = (urllib.parse.urlparse(str(url)).hostname or "").lower()
+    if not host:
+        return 1
+    if (
+        ".mcdn.bilivideo." in host
+        or "szbdyd.com" in host
+        or "pcdn" in host
+        or re.fullmatch(r"\d+(?:\.\d+){3}", host)
+    ):
+        return 2
+    if host.startswith("upos-") or (
+        host.endswith((".bilivideo.com", ".bilivideo.cn")) and ("upos" in host or "mirror" in host)
+    ):
+        return 0
+    return 1
+
+
 def stream_urls(stream_dict):
-    """Extract deduplicated [baseUrl, *backupUrl] list from a DASH stream item."""
+    """Extract deduplicated [baseUrl, *backupUrl] list from a DASH stream item, prioritizing non-PCDN nodes."""
     if not isinstance(stream_dict, dict):
         return []
     raw = []
@@ -493,7 +546,7 @@ def stream_urls(stream_dict):
         if s and s not in seen:
             seen.add(s)
             out.append(s)
-    return out
+    return sorted(out, key=_cdn_priority)
 
 
 def playurl_dash(bvid, cid, cookie="", qn=1080):

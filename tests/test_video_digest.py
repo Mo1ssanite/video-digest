@@ -5,6 +5,7 @@ Zero real network requests, zero GPU/Whisper invocation.
 """
 import contextlib
 import email.message
+import gzip
 import io
 import json
 import os
@@ -912,6 +913,263 @@ class TestBiliEnhancements(VideoDigestTestBase):
         self.assertIn("## 评论区精选（置顶 / 高赞）", md)
         self.assertIn("[置顶] **UP**（👍 88）：勘误：第2分钟写错了", md)
         self.assertIn("包含 B 站平台自动生成的官方 AI 总结", md)
+
+
+class TestV102Enhancements(VideoDigestTestBase):
+    def test_13_extract_source_and_pcdn_deprioritization(self):
+        # 13a. App share text extraction (Bilibili / Douyin / balanced parens / bare BV / local file)
+        bili_share = "【测试标题】 https://b23.tv/AbCdEf1，"
+        self.assertEqual(bc.extract_source(bili_share), "https://b23.tv/AbCdEf1")
+
+        dy_share = "5.12 复制打开抖音，看看【某作品】 https://v.douyin.com/iXyZ123/ 哈哈哈！"
+        self.assertEqual(bc.extract_source(dy_share), "https://v.douyin.com/iXyZ123/")
+
+        paren_wrapped = "(见 https://example.com/movie_(cut))。"
+        self.assertEqual(bc.extract_source(paren_wrapped), "https://example.com/movie_(cut)")
+
+        self.assertEqual(bc.extract_source("BV1xx411c7mD"), "BV1xx411c7mD")
+
+        local_file = Path(self.tmp) / "my video (final).mp4"
+        local_file.write_bytes(b"MP4")
+        self.assertEqual(bc.extract_source(str(local_file)), str(local_file))
+
+        # 13b. stream_urls moves slow PCDN nodes behind official upos/normal nodes while keeping them as fallback
+        stream = {
+            "baseUrl": "https://xy123.mcdn.bilivideo.cn:8080/live/stream.m4s",
+            "backupUrl": [
+                "https://114.114.114.114/edge.m4s",
+                "https://edge.szbdyd.com/p2p.m4s",
+                "https://cn-gd-fx-01-02.bilivideo.com/normal.m4s",
+                "https://upos-sz-mirrorcos.bilivideo.com/upos.m4s",
+            ],
+        }
+        ranked = bc.stream_urls(stream)
+        self.assertEqual(len(ranked), 5)
+        self.assertTrue(ranked[0].startswith("https://upos-sz-mirrorcos.bilivideo.com/"))
+        self.assertTrue(ranked[1].startswith("https://cn-gd-fx-01-02.bilivideo.com/"))
+        self.assertEqual(
+            set(ranked[2:]),
+            {
+                "https://xy123.mcdn.bilivideo.cn:8080/live/stream.m4s",
+                "https://114.114.114.114/edge.m4s",
+                "https://edge.szbdyd.com/p2p.m4s",
+            },
+        )
+
+    def test_14_stdlib_oaep_refresh_and_auto_throttle(self):
+        # 14a. Stdlib RSA-OAEP correspondPath produces valid 256-char lowercase hex
+        h1 = bl._correspond_path(1700000000000)
+        h2 = bl._correspond_path(1700000000000)
+        self.assertEqual(len(h1), 256)
+        self.assertTrue(all(ch in "0123456789abcdef" for ch in h1))
+        self.assertNotEqual(h1, h2)
+        det_seed = b"\x01" * 32
+        self.assertEqual(
+            bl._correspond_path(1700000000000, _seed=det_seed),
+            bl._correspond_path(1700000000000, _seed=det_seed),
+        )
+
+        # 14b. Missing ac_time_value -> clean missing_token error
+        cred_path = Path(self.tmp) / "cred" / "credential.json"
+        cred_path.parent.mkdir(parents=True, exist_ok=True)
+        cred_path.write_text(json.dumps({"sessdata": "S_OLD", "bili_jct": "J_OLD"}), encoding="utf-8")
+        rc_miss, res_miss = bl.refresh_login(cred_path=cred_path)
+        self.assertEqual(rc_miss, 1)
+        self.assertEqual(res_miss["status"], "missing_token")
+
+        # 14c. not_needed when cookie/info says refresh=False
+        seed_cred = {
+            "sessdata": "OLD_SESS_SECRET",
+            "bili_jct": "OLD_JCT_SECRET",
+            "ac_time_value": "OLD_RT_SECRET",
+            "buvid3": "ORIG_B3infoc",
+            "buvid4": "ORIG_B4",
+            "b_nut": "1700000000",
+            "dedeuserid": "42",
+        }
+        cred_path.write_text(json.dumps(seed_cred), encoding="utf-8")
+
+        import http.cookiejar
+
+        class FakeResp:
+            def __init__(self, body_data, set_cookies=(), content_encoding=""):
+                self._raw = body_data.encode("utf-8") if isinstance(body_data, str) else body_data
+                self._headers = email.message.Message()
+                if content_encoding:
+                    self._headers.add_header("Content-Encoding", content_encoding)
+                for sc in set_cookies:
+                    self._headers.add_header("Set-Cookie", sc)
+
+            @property
+            def headers(self):
+                return self._headers
+
+            def info(self):
+                return self._headers
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeNotNeededOpener:
+            def open(self, req, timeout=20):
+                if "cookie/info" in req.full_url:
+                    return FakeResp(json.dumps({"code": 0, "data": {"refresh": False, "timestamp": 1700000000000}}))
+                raise AssertionError(f"unexpected url: {req.full_url}")
+
+        with mock.patch("bili_login._make_opener", return_value=(http.cookiejar.CookieJar(), FakeNotNeededOpener())):
+            rc_nn, res_nn = bl.refresh_login(cred_path=cred_path, force=False)
+        self.assertEqual(rc_nn, 0)
+        self.assertEqual(res_nn["status"], "not_needed")
+        self.assertFalse(res_nn["refreshed"])
+
+        # 14d. Full refresh success preserves buvid3/buvid4/b_nut, updates tokens, writes .bak, confirms, leaks zero secrets
+        jar_ref = http.cookiejar.CookieJar()
+        confirm_called = {"ok": False}
+
+        class FakeRefreshOpener:
+            def open(self, req, timeout=20):
+                u = req.full_url
+                if "cookie/info" in u:
+                    return FakeResp(json.dumps({"code": 0, "data": {"refresh": True, "timestamp": 1700000000123}}))
+                if "correspond/1/" in u:
+                    gz = gzip.compress(b'<html><body><div id="1-name">CSRF_ONE_TIME</div></body></html>')
+                    return FakeResp(gz, content_encoding="gzip")
+                if "cookie/refresh" in u:
+                    resp = FakeResp(
+                        json.dumps({"code": 0, "data": {"refresh_token": "NEW_RT_SECRET"}}),
+                        set_cookies=[
+                            "SESSDATA=NEW_SESS_SECRET; Path=/; Domain=.bilibili.com",
+                            "bili_jct=NEW_JCT_SECRET; Path=/; Domain=.bilibili.com",
+                        ],
+                    )
+                    jar_ref.extract_cookies(resp, req)
+                    return resp
+                if "confirm/refresh" in u:
+                    confirm_called["ok"] = True
+                    return FakeResp(json.dumps({"code": 0}))
+                if "web-interface/nav" in u:
+                    return FakeResp(json.dumps({"code": 0, "data": {"isLogin": True, "uname": "RefreshedUser", "mid": 42}}))
+                raise AssertionError(f"unexpected url: {u}")
+
+        buf_ref_out = io.StringIO()
+        buf_ref_err = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(jar_ref, FakeRefreshOpener())), \
+             mock.patch.object(sys, "argv", ["bili_login.py", "--refresh", "--cred-out", str(cred_path), "--json"]), \
+             contextlib.redirect_stdout(buf_ref_out), \
+             contextlib.redirect_stderr(buf_ref_err):
+            rc_ref = bl.main()
+        self.assertEqual(rc_ref, 0)
+        self.assertTrue(confirm_called["ok"])
+        ref_res = json.loads(buf_ref_out.getvalue().strip())
+        self.assertTrue(ref_res["ok"])
+        self.assertTrue(ref_res["refreshed"])
+        self.assertEqual(ref_res["uname"], "RefreshedUser")
+
+        new_saved = json.loads(cred_path.read_text(encoding="utf-8"))
+        self.assertEqual(new_saved["sessdata"], "NEW_SESS_SECRET")
+        self.assertEqual(new_saved["bili_jct"], "NEW_JCT_SECRET")
+        self.assertEqual(new_saved["ac_time_value"], "NEW_RT_SECRET")
+        self.assertEqual(new_saved["buvid3"], "ORIG_B3infoc")
+        self.assertEqual(new_saved["buvid4"], "ORIG_B4")
+        self.assertEqual(new_saved["b_nut"], "1700000000")
+        bak_saved = json.loads(Path(str(cred_path) + ".bak").read_text(encoding="utf-8"))
+        self.assertEqual(bak_saved["sessdata"], "OLD_SESS_SECRET")
+
+        logs_all = buf_ref_out.getvalue() + buf_ref_err.getvalue()
+        for sec in ("OLD_SESS_SECRET", "NEW_SESS_SECRET", "OLD_JCT_SECRET", "NEW_JCT_SECRET", "OLD_RT_SECRET", "NEW_RT_SECRET"):
+            self.assertNotIn(sec, logs_all)
+
+        # 14e. maybe_auto_refresh throttles within 24h & respects VIDEO_DIGEST_NO_AUTO_REFRESH
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["VIDEO_DIGEST_NO_AUTO_REFRESH"] = "1"
+        with mock.patch("bili_login.refresh_login") as m_ref_skip:
+            self.assertFalse(bl.maybe_auto_refresh(cred_path=cred_path))
+            self.assertEqual(m_ref_skip.call_count, 0)
+
+        os.environ.pop("VIDEO_DIGEST_NO_AUTO_REFRESH", None)
+        with mock.patch("bili_login.refresh_login", return_value=(0, {"ok": True, "refreshed": True})) as m_ref_auto:
+            self.assertTrue(bl.maybe_auto_refresh(cred_path=cred_path, min_interval_sec=86400, log_fn=lambda _: None))
+            # Second call within 24h must hit marker throttle (0 network calls)
+            self.assertFalse(bl.maybe_auto_refresh(cred_path=cred_path, min_interval_sec=86400, log_fn=lambda _: None))
+            self.assertEqual(m_ref_auto.call_count, 1)
+
+    def test_15_check_diagnose_normal_and_risk_controlled(self):
+        cred_path = Path(self.tmp) / "diag_cred.json"
+        secret_s = "DIAG_SESS_999"
+        cred_path.write_text(
+            json.dumps({
+                "sessdata": secret_s,
+                "bili_jct": "DIAG_JCT_888",
+                "ac_time_value": "DIAG_RT_777",
+                "buvid3": "DIAG_B3infoc",
+                "buvid4": "DIAG_B4",
+                "b_nut": "1700000000",
+            }),
+            encoding="utf-8",
+        )
+        os.environ.pop("BILIBILI_COOKIE", None)
+
+        class FakeDiagResp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode("utf-8")
+
+            def read(self):
+                return self._raw
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class FakeDiagOpener:
+            def open(self, req, timeout=20):
+                if "web-interface/nav" in req.full_url:
+                    return FakeDiagResp({"code": 0, "data": {"isLogin": True, "uname": "DiagUser", "mid": 7}})
+                if "cookie/info" in req.full_url:
+                    return FakeDiagResp({"code": 0, "data": {"refresh": False}})
+                raise AssertionError(f"unexpected opener url: {req.full_url}")
+
+        # Normal state
+        buf_ok = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(None, FakeDiagOpener())), \
+             mock.patch("bili_common.api", return_value={"code": 0, "data": {"list": [{"bvid": "BV1ok", "cid": 11}]}}), \
+             mock.patch("bili_common.wbi_api", return_value={"code": 0, "data": {"subtitle": {"subtitles": [{"lan": "ai-zh"}]}}}), \
+             mock.patch.object(sys, "argv", ["bili_login.py", "--check", "--diagnose", "--cred-out", str(cred_path), "--json"]), \
+             contextlib.redirect_stdout(buf_ok), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc1 = bl.main()
+        self.assertEqual(rc1, 0)
+        d_ok = json.loads(buf_ok.getvalue().strip())
+        self.assertTrue(d_ok["logged_in"])
+        diag = d_ok["diagnosis"]
+        self.assertTrue(diag["fingerprint"]["has_buvid3"])
+        self.assertTrue(diag["fingerprint"]["buvid3_infoc"])
+        self.assertTrue(diag["fingerprint"]["has_refresh_token"])
+        self.assertFalse(diag["refresh_needed"])
+        self.assertEqual(diag["subtitle_probe"]["status"], "ok")
+        self.assertTrue(diag["subtitle_probe"]["has_subtitles"])
+        self.assertNotIn(secret_s, buf_ok.getvalue())
+
+        # -352 risk_controlled probe state
+        buf_risk = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(None, FakeDiagOpener())), \
+             mock.patch("bili_common.api", return_value={"code": 0, "data": {"list": [{"bvid": "BV1risk", "cid": 22}]}}), \
+             mock.patch("bili_common.wbi_api", return_value={"code": -352, "_risk_controlled": True}), \
+             mock.patch.object(sys, "argv", ["bili_login.py", "--check", "--diagnose", "--cred-out", str(cred_path), "--json"]), \
+             contextlib.redirect_stdout(buf_risk), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc2 = bl.main()
+        self.assertEqual(rc2, 0)
+        d_risk = json.loads(buf_risk.getvalue().strip())
+        self.assertEqual(d_risk["diagnosis"]["subtitle_probe"]["status"], "risk_controlled")
+        self.assertEqual(d_risk["diagnosis"]["subtitle_probe"]["code"], -352)
 
 
 if __name__ == "__main__":

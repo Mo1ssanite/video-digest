@@ -50,6 +50,7 @@ description: |
    ```bash
    python scripts/video_digest.py "/path/to/video.mp4" --json
    ```
+   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频链接。
    可用 `-o <输出根目录>` 或环境变量 `VIDEO_DIGEST_OUT` 指定输出位置（默认 `./video-digest-out`）。
 
 2. **解析 stdout JSON**：
@@ -85,11 +86,12 @@ description: |
 
 公开 B 站视频无需登录即可抽帧；但 B 站的 AI 字幕和更高清流通常需要登录。当遇到 `anonymous_bili: true` 且无字幕、或用户希望登录 B 站时，**绝不要让用户把 `SESSDATA` / Cookie 粘贴进聊天框**，而是走官方扫码登录把凭证直接落盘到本地：
 
-1. **检查登录状态**：
+1. **检查登录状态与诊断**：
    ```bash
    python scripts/bili_login.py --check --json
+   python scripts/bili_login.py --check --diagnose --json
    ```
-   若返回 `status: "expired"`，说明本地凭证已失效，需按下面步骤重新扫码。
+   若返回 `status: "expired"`，说明本地凭证已失效，需按下面步骤重新扫码；日常使用会每 24 小时节流自动检查并按需调用官方协议续期（也可显式执行 `python scripts/bili_login.py --refresh --json`），尽量只需要首次扫码一次。遇到字幕空或疑似 `-352` 时可加 `--diagnose` 核对设备指纹与接口状态。
 2. **生成二维码并交付给用户扫码（按宿主能力选择）**：
    ```bash
    python scripts/bili_login.py --start --json
