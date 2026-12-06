@@ -182,9 +182,10 @@ python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 python scripts/video_digest.py "./demo.mp4"
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD" --json
 
-# 2. 纯画面抽帧与按秒补帧（跳过全片探路，适合核对公式 / 小字 / 可疑字幕）
+# 2. 纯画面抽帧、按词校对与局部放大（跳过全片探路，适合核对公式 / 小字 / 可疑字幕）
 python scripts/video_scene_frames.py "./dance_or_ui.mp4" --json
-python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7mD" --at "02:40,165.5" --json
+python scripts/video_scene_frames.py "./video-digest-out/BV1xx_标题" --find "可疑词1,可疑词2" --crop bottom --json
+python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7mD" --at "02:40,165.5" --pad 1.5 --crop bottom --json
 ```
 
 ### 参数速查
@@ -201,6 +202,9 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | `--no-summary` | `video_digest.py` | 不抓取 B 站官方 AI 总结与章节目录 |
 | `--whisper` | `video_digest.py` | 平台无字幕时调用本地 `faster-whisper` 转录（保留时间轴） |
 | `--at "02:40,165.5"` | `video_scene_frames.py` | 按指定时间点直接补抽原图（支持秒数或 `mm:ss`），跳过探路扫描 |
+| `--find "词1,词2"` | `video_scene_frames.py` | 从已归档 `meta.json` 字幕反查精确秒数，优先复用已有截图或按需补抽原帧 |
+| `--pad 1.5` | `video_scene_frames.py` | 配合 `--at` 或 `--find` 在目标时刻前后扩展 `±N` 秒包络帧 |
+| `--crop bottom` | `video_scene_frames.py` | 配合 `--at` 或 `--find` 裁切放大局部区域（支持 `bottom/top/center/left/right` 或 `x,y,w,h`） |
 | `--dry` | `video_scene_frames.py` | 仅在探路流上试跑选点，不拉取 1080p 帧 |
 
 ---

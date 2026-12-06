@@ -21,7 +21,8 @@ description: |
 | **只看画面**（穿搭、舞蹈、动作、镜头构图、UI 操作录屏） | `python scripts/video_scene_frames.py <src> --json` | 不取字幕，直接分块差分抽帧 + 拼联系表 |
 | **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md` |
 | **只要字幕不要图** | `python scripts/video_digest.py <src> --no-frames --json` | 只拉平台字幕并整理成带 `[mm:ss]` 分段的 `index.md` |
-| **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --json` | 跳过全片探路，直接截取指定 1～2 秒的 1080p 原帧 |
+| **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 从归档字幕反查精确秒数，复用或补抽高清帧并输出底部放大裁切图 |
+| **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --crop bottom --json` | 跳过全片探路，直接截取指定 1～2 秒的 1080p 原帧（可选局部放大） |
 
 判断原则：**如果把视频静音播放，我还需要看画面吗？**
 - 只需要看画面 → `video_scene_frames.py`
@@ -64,10 +65,17 @@ description: |
    - 先用读图工具读取 `contact_sheets` 中的拼图，快速浏览全片视觉节奏，并记住需要看清小字的格子的时间戳。
    - 再去 `frames/` 目录读取对应时间戳的原尺寸图片（如 `f00157.67s.jpg`），避免把几十张大图一次性塞进上下文。
    - 配合读取 `index_md` 获取分段字幕、简介、视频章节目录、评论区精选（置顶/高赞常含课代表总结与勘误）、B 站官方 AI 总结（已单独标注来源，引用前需核对原片）以及带时间戳的帧上下文。
-   - **怀疑 AI 字幕有错字或某公式没落到主帧上**：按 `index.md` 里的 `[mm:ss]` 直接用 `--at` 定点补抽那 1～2 帧原图核对（约 2 秒完成，不重扫全片）：
-     ```bash
-     python scripts/video_scene_frames.py <src> --at 02:40,02:45 --json
-     ```
+   - **AI 字幕画字互校红线（`subtitle_source == "AI字幕"` 时适用）**：
+     - 凡遇以下 **4 类高危信号** 之一，在向用户下结论或引用专有信息前，**优先核对画面、不得凭空脑补**：
+       1. 明显同音生造词或语意突兀词（如「蓝牙版式」「万元辅」）；
+       2. 畸形中英混拼或疑似英文专有名词误识（如「就想要这ROPIC」）；
+       3. 影响结论的关键数字、命令参数、公式、项目名或人名；
+       4. 评论区置顶或高赞提示的 UP/课代表勘误。
+     - **省 Token 批处理原则**：不要逐句校对；将通篇发现的 2～5 个可疑词合并进**一次** `--find` 调用批量取证（附近 `≤ 2s` 已有截图时 0 流量秒级复用，可配合 `--crop bottom` 看清底部硬字幕、或 `--pad 1.5` 防翻页扑空）：
+       ```bash
+       python scripts/video_scene_frames.py <out_dir_或_src> --find "词1,词2,词3" --crop bottom --json
+       ```
+     - 若已知确切秒数或核对无字幕画面，也可用 `--at 02:40,02:45 --pad 1.0 --crop bottom --json` 定点补抽（约 2 秒完成，不重扫全片）。
 
 4. **多条 B 站视频必须串行处理**：
    B 站 CDN 对同一 IP 的并发 Range seek 敏感，并发容易触发限流或变慢。需要看多条视频时，逐条串行调用。

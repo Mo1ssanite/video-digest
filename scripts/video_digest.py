@@ -280,6 +280,13 @@ def render_md(info, frames, points):
     lines += [
         "## 字幕全文（%d 字）" % len(info.get("transcript") or ""),
         "",
+    ]
+    if info.get("sub_src") == "AI字幕" and (info.get("transcript") or "").strip():
+        lines += [
+            '> 提示：本段为平台 AI 自动转写字幕，专有名词、英文、数字与公式易误识；发现可疑词可用 `python scripts/video_scene_frames.py "<档案目录>" --find "<词1,词2>" --crop bottom --json` 定点取高清帧与底部字幕放大图核对。',
+            "",
+        ]
+    lines += [
         (bc.format_transcript(info.get("segments") or [])
          or info.get("transcript") or "（无可用字幕）"),
         "",

@@ -1177,5 +1177,163 @@ class TestV102Enhancements(VideoDigestTestBase):
         self.assertEqual(d_risk["diagnosis"]["subtitle_probe"]["code"], -352)
 
 
+class TestFindCropVerification(VideoDigestTestBase):
+    def test_16_crop_spec_and_pillow_crop_and_pad(self):
+        # 16a. parse_crop_spec presets, normalized, pixel, and invalid inputs
+        self.assertEqual(vsf.parse_crop_spec("BOTTOM"), ("ratio", 0.0, 0.72, 1.0, 0.28, "bottom"))
+        self.assertEqual(vsf.parse_crop_spec("top"), ("ratio", 0.0, 0.0, 1.0, 0.28, "top"))
+        self.assertEqual(vsf.parse_crop_spec("center"), ("ratio", 0.15, 0.15, 0.70, 0.70, "center"))
+        self.assertEqual(vsf.parse_crop_spec("0.1,0.5,0.8,0.4"), ("ratio", 0.1, 0.5, 0.8, 0.4, "crop"))
+        self.assertEqual(vsf.parse_crop_spec("100,200,400,150"), ("px", 100.0, 200.0, 400.0, 150.0, "crop"))
+        for bad in ("", "unknown", "0.1,0.2", "0,0,0,0.5", "-0.1,0,0.5,0.5", "0.1,0.2,abc,0.3"):
+            with self.assertRaises(ValueError):
+                vsf.parse_crop_spec(bad)
+
+        # 16b. crop_frame_file crops and upscales small bottom strips
+        src_img = Path(self.tmp) / "f00010.00s.jpg"
+        Image.new("RGB", (640, 360), (20, 40, 80)).save(src_img)
+        crops_dir = Path(self.tmp) / "crops"
+        bottom_crop = vsf.crop_frame_file(src_img, vsf.parse_crop_spec("bottom"), crops_dir)
+        self.assertTrue(Path(bottom_crop).is_file())
+        with Image.open(bottom_crop) as cim:
+            # 640x101 (bottom 28% of 360) upscaled 2x -> 1280x202
+            self.assertEqual(cim.size, (1280, 202))
+
+        # 16c. expand_with_pad boundary clamping and deduplication
+        self.assertEqual(vsf.expand_with_pad([0.5, 19.5], pad_sec=1.5, duration=20.0), [0.0, 0.5, 2.0, 18.0, 19.5, 19.85])
+
+        # 16d. --at with --pad and --crop end-to-end JSON output
+        fake_prep = {
+            "bvid": "BV1cp1234567", "page": 1, "part": "", "total_pages": 1,
+            "cid": 333, "title": "裁切测试", "duration": 30.0, "duration_api": 30.0,
+            "duration_stream": 30.0, "width": 1280, "height": 720, "fps": 0.0,
+            "low_url": "https://low1", "low_urls": ["https://low1"], "low_q": "640x360",
+            "high_url": "https://hi1", "high_urls": ["https://hi1"], "high_q": "1280x720",
+            "codec": "avc1",
+        }
+        seen_pts = []
+
+        def fake_grab_pad(points, outdir, **kw):
+            seen_pts.extend(points)
+            outdir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in points:
+                fp = outdir / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (640, 360), (15, 60, 90)).save(fp)
+                out.append((t, str(fp)))
+            return out
+
+        buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab_pad), \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", "https://www.bilibili.com/video/BV1cp1234567",
+                 "-o", str(self.out_dir), "--at", "10.0", "--pad", "1.5", "--crop", "bottom", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vsf.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_pts, [8.5, 10.0, 11.5])
+        res = json.loads(buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "at")
+        self.assertEqual(len(res["crops"]), 3)
+        self.assertTrue(all("crop_file" in f and Path(f["crop_file"]).is_file() for f in res["frames"]))
+
+    def test_17_find_and_grab_reuse_cross_segment_and_ai_notice(self):
+        # Create archived folder with single-segment match, cross-segment match, and one nearby frame
+        adir = self.out_dir / "BV1fd1234567_校对测试"
+        (adir / "frames").mkdir(parents=True, exist_ok=True)
+        existing_f = adir / "frames" / "f00113.00s.jpg"
+        Image.new("RGB", (640, 360), (30, 80, 120)).save(existing_f)
+
+        meta = {
+            "source": "https://www.bilibili.com/video/BV1fd1234567",
+            "name": adir.name,
+            "info": {
+                "kind": "bilibili",
+                "bvid": "BV1fd1234567",
+                "title": "校对测试",
+                "url": "https://www.bilibili.com/video/BV1fd1234567",
+                "duration": 200.0,
+                "sub_src": "AI字幕",
+                "segments": [
+                    [10.0, 12.0, "就像这"],
+                    [12.0, 15.0, "ROPIC的公司"],
+                    [112.0, 114.0, "我们看下面的蓝牙版式示例"],
+                ],
+            },
+            "frames": [
+                {"t": 113.0, "file": str(existing_f), "representative": False},
+            ],
+        }
+        (adir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        # 17a. Full reuse hit -> zero grab_at / zero ffmpeg + bottom crop generation via CLI
+        buf_reuse = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg", side_effect=AssertionError("should not require ffmpeg")), \
+             mock.patch("video_scene_frames.grab_at", side_effect=AssertionError("should not grab")), \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", str(adir),
+                 "--find", "蓝牙版式", "--crop", "bottom", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_reuse), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc1 = vsf.main()
+        self.assertEqual(rc1, 0)
+        res1 = json.loads(buf_reuse.getvalue().strip())
+        self.assertTrue(res1["ok"])
+        self.assertEqual(res1["mode"], "find")
+        self.assertEqual(res1["reused_count"], 1)
+        self.assertEqual(res1["grabbed_count"], 0)
+        self.assertEqual(res1["unmatched_terms"], [])
+        self.assertEqual(len(res1["matches"]), 1)
+        self.assertTrue(res1["matches"][0]["frames"][0]["reused"])
+        self.assertTrue(Path(res1["matches"][0]["frames"][0]["crop_file"]).is_file())
+
+        # 17b. Mixed query: reused ("蓝牙版式") + cross-segment missing ("这ROPIC") + unmatched ("不存在词")
+        grab_calls = []
+
+        def fake_grab_at(src, outroot, timestamps, **kw):
+            grab_calls.append(list(timestamps))
+            out_frames = []
+            for t in timestamps:
+                fp = adir / "frames" / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (640, 360), (90, 50, 20)).save(fp)
+                out_frames.append({"t": t, "file": str(fp)})
+            return {"name": adir.name, "out_dir": str(adir), "points": list(timestamps), "frames": out_frames, "crops": [], "duration": 200.0}
+
+        with mock.patch("video_scene_frames.grab_at", side_effect=fake_grab_at):
+            res2 = vsf.find_and_grab(
+                "https://www.bilibili.com/video/BV1fd1234567",
+                self.out_dir,
+                "蓝牙版式,这ROPIC,不存在词",
+                crop_spec="bottom",
+            )
+        self.assertEqual(len(grab_calls), 1)
+        self.assertEqual(grab_calls[0], [12.0])
+        self.assertEqual(res2["reused_count"], 1)
+        self.assertEqual(res2["grabbed_count"], 1)
+        self.assertEqual(res2["unmatched_terms"], ["不存在词"])
+        self.assertEqual([m["term"] for m in res2["matches"]], ["蓝牙版式", "这ROPIC"])
+        self.assertFalse(res2["matches"][1]["frames"][0]["reused"])
+        self.assertTrue(Path(res2["matches"][1]["frames"][0]["crop_file"]).is_file())
+
+        # 17c. render_md shows --find reminder only for AI字幕, not CC字幕
+        base_info = {
+            "kind": "bilibili", "bvid": "BV1fd1234567", "page": 1, "title": "校对测试",
+            "author": "UP", "duration": 100, "lan": "ai-zh",
+            "url": "https://www.bilibili.com/video/BV1fd1234567",
+            "desc": "简介", "transcript": "测试AI字幕正文", "segments": [(0.0, 2.0, "测试AI字幕正文")],
+        }
+        md_ai = vd.render_md({**base_info, "sub_src": "AI字幕"}, [], [])
+        md_cc = vd.render_md({**base_info, "sub_src": "CC字幕"}, [], [])
+        self.assertIn("--find", md_ai)
+        self.assertIn("--crop bottom", md_ai)
+        self.assertNotIn("--find", md_cc)
+
+
 if __name__ == "__main__":
     unittest.main()

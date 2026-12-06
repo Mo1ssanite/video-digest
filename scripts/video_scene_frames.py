@@ -913,14 +913,122 @@ def parse_timestamps(spec: str):
     return sorted(set(vals))
 
 
-def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=None):
+_CROP_PRESETS = {
+    "bottom": (0.0, 0.72, 1.0, 0.28),
+    "top": (0.0, 0.0, 1.0, 0.28),
+    "center": (0.15, 0.15, 0.70, 0.70),
+    "left": (0.0, 0.0, 0.50, 1.0),
+    "right": (0.50, 0.0, 0.50, 1.0),
+}
+
+
+def parse_crop_spec(spec: str):
+    """Parse --crop preset (bottom/top/center/left/right) or normalized/pixel x,y,w,h."""
+    s = str(spec or "").strip()
+    if not s:
+        raise ValueError("未提供有效的 --crop 区域")
+    key = s.lower()
+    if key in _CROP_PRESETS:
+        x, y, w, h = _CROP_PRESETS[key]
+        return ("ratio", x, y, w, h, key)
+
+    parts = [p.strip() for p in re.split(r"[,，\s]+", s) if p.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"无法解析 --crop 参数: {spec}（支持 bottom/top/center/left/right 或 x,y,w,h）")
+    try:
+        x, y, w, h = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"无法解析 --crop 数值: {spec}")
+    if any(math.isnan(v) or math.isinf(v) for v in (x, y, w, h)):
+        raise ValueError(f"--crop 包含无效数值: {spec}")
+    if x < 0 or y < 0 or w <= 0 or h <= 0:
+        raise ValueError(f"--crop 坐标须非负且宽高须大于 0: {spec}")
+
+    if max(x, y, w, h) <= 1.0 and x + w <= 1.001 and y + h <= 1.001:
+        return ("ratio", x, y, w, h, "crop")
+    if w < 1 or h < 1:
+        raise ValueError(f"像素模式 --crop 宽高须至少为 1: {spec}")
+    return ("px", x, y, w, h, "crop")
+
+
+def crop_frame_file(img_path, crop_parsed, crops_dir: Path) -> str:
+    """Crop a region from img_path using Pillow and upscale small strips for readability."""
+    from PIL import Image
+
+    mode, x, y, w, h, tag = crop_parsed
+    crops_dir = Path(crops_dir)
+    crops_dir.mkdir(parents=True, exist_ok=True)
+    src_p = Path(img_path)
+    out_p = crops_dir / f"{src_p.stem}_{tag}.jpg"
+
+    with Image.open(src_p) as im:
+        iw, ih = im.size
+        if mode == "ratio":
+            left = int(round(x * iw))
+            top = int(round(y * ih))
+            right = int(round((x + w) * iw))
+            bottom = int(round((y + h) * ih))
+        else:
+            left = int(round(x))
+            top = int(round(y))
+            right = int(round(x + w))
+            bottom = int(round(y + h))
+
+        left = max(0, min(left, max(0, iw - 1)))
+        top = max(0, min(top, max(0, ih - 1)))
+        right = max(left + 1, min(right, iw))
+        bottom = max(top + 1, min(bottom, ih))
+
+        cropped = im.crop((left, top, right, bottom)).convert("RGB")
+        cw, ch = cropped.size
+        if ch < 360 and cw < 1200 and max(cw, ch) > 0:
+            scale = min(2.0, 1920.0 / float(max(cw, ch)))
+            if scale > 1.05:
+                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+                cropped = cropped.resize(
+                    (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
+                    resample,
+                )
+        cropped.save(str(out_p), quality=92)
+    return str(out_p)
+
+
+def expand_with_pad(points, pad_sec: float = 0.0, duration: float = 0.0):
+    """Expand target timestamps with +/- pad_sec envelope, clamped to [0, duration - 0.15]."""
+    pts = [float(t) for t in (points or []) if float(t) >= 0]
+    pad = float(pad_sec or 0.0)
+    if math.isnan(pad) or math.isinf(pad) or pad < 0:
+        raise ValueError(f"--pad 不能为负数或无效值: {pad_sec}")
+    if pad <= 0:
+        out = []
+        for t in pts:
+            v = min(t, duration - 0.15) if duration > 0.2 else t
+            out.append(round(max(0.0, v), 3))
+        return sorted(set(out))
+
+    expanded = []
+    limit = (duration - 0.15) if duration > 0.2 else None
+    for t in pts:
+        for cand in (max(0.0, t - pad), t, t + pad):
+            if limit is not None:
+                cand = min(cand, limit)
+            expanded.append(round(max(0.0, cand), 2))
+    return sorted(set(expanded))
+
+
+def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=None, pad=0.0, crop_spec=None):
     """按指定时间点直接补抽原尺寸帧（跳过 360p 探路流与全片扫描，不覆盖现有 meta.json/sheets）。"""
-    bc.require_ffmpeg(need_ffprobe=True)
+    crop_parsed = parse_crop_spec(crop_spec) if crop_spec else None
     points = sorted(set(round(float(t), 3) for t in (timestamps or [])))
     if not points:
         raise ValueError("未提供有效时间点")
     if any(t < 0 for t in points):
         raise ValueError("时间点不能为负数")
+    pad_val = float(pad or 0.0)
+    if math.isnan(pad_val) or math.isinf(pad_val) or pad_val < 0:
+        raise ValueError("--pad 不能为负数或无效值")
+
+    bc.require_ffmpeg(need_ffprobe=True)
 
     tmpdir = None
     outroot = Path(outroot)
@@ -949,11 +1057,11 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
             real_dur = float(meta.get("duration") or 0)
 
         if real_dur > 0.2:
-            limit = real_dur - 0.15
-            clamped = sorted(set(round(min(t, limit), 2) for t in points if t <= real_dur))
-            if not clamped:
+            valid_raw = [t for t in points if t <= real_dur]
+            if not valid_raw:
                 raise RuntimeError(f"指定时间点均超出视频时长 ({real_dur:.1f}s)")
-            points = clamped
+            points = valid_raw
+        points = expand_with_pad(points, pad_sec=pad_val, duration=real_dur)
 
         outdir = outroot / name
         log(f"[2/2] 按需定点抽帧（{len(points)} 个时刻: {', '.join(f'{t:.2f}s' for t in points)}）...")
@@ -968,12 +1076,23 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
         else:
             frames = grab_frames(points, outdir / "frames", src_path=src_path)
 
+        frame_items = []
+        crops = []
+        for t, f in frames:
+            item = {"t": t, "file": f}
+            if crop_parsed:
+                cp = crop_frame_file(f, crop_parsed, outdir / "crops")
+                item["crop_file"] = cp
+                crops.append(cp)
+            frame_items.append(item)
+
         log(f"      完成: {len(frames)} 帧 → {outdir / 'frames'}")
         return {
             "name": name,
             "out_dir": str(outdir),
             "points": points,
-            "frames": [{"t": t, "file": f} for t, f in frames],
+            "frames": frame_items,
+            "crops": crops,
             "duration": real_dur,
         }
     finally:
@@ -981,9 +1100,287 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
             shutil.rmtree(tmpdir, ignore_errors=True)
 
 
+def _resolve_archive_dir(src: str, outroot: Path) -> Path:
+    raw = str(src or "").strip()
+    if raw:
+        p = Path(raw).expanduser()
+        if p.is_dir() and (p / "meta.json").is_file():
+            return p
+        if p.is_file() and p.name in ("meta.json", "index.md") and (p.parent / "meta.json").is_file():
+            return p.parent
+
+    clean = bc.extract_source(raw)
+    outroot = Path(outroot)
+    if outroot.is_dir():
+        candidates = sorted(
+            [d for d in outroot.iterdir() if d.is_dir() and (d / "meta.json").is_file()],
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        bvid, page = bc.parse_bili_ref(clean)
+        if bvid:
+            page_prefix = f"{bvid}_P{int(page)}_" if int(page or 1) > 1 else f"{bvid}_"
+            for d in candidates:
+                if d.name.startswith(page_prefix) and not (int(page or 1) == 1 and re.match(rf"^{re.escape(bvid)}_P\d+_", d.name)):
+                    return d
+            for d in candidates:
+                if d.name.startswith(f"{bvid}_"):
+                    return d
+            for d in candidates:
+                try:
+                    mj = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                    if (mj.get("info") or {}).get("bvid") == bvid:
+                        return d
+                except Exception:
+                    pass
+        else:
+            stem_name = bc.out_name("", Path(clean).stem)
+            for d in candidates:
+                if d.name == stem_name or d.name.startswith(f"{stem_name}_"):
+                    return d
+            for d in candidates:
+                try:
+                    mj = json.loads((d / "meta.json").read_text(encoding="utf-8"))
+                    info_url = (mj.get("info") or {}).get("url") or ""
+                    if clean and (mj.get("source") == clean or info_url == clean):
+                        return d
+                except Exception:
+                    pass
+
+    raise RuntimeError("未找到对应的已归档目录（meta.json），请先运行 video_digest.py 生成档案，或直接传入档案目录路径")
+
+
+def _collect_existing_frames(archive_dir: Path, meta: dict):
+    found = {}
+    for item in (meta.get("frames") or []):
+        if isinstance(item, dict):
+            f = item.get("file") or item.get("path")
+            if not f:
+                continue
+            fp = Path(f)
+            if not fp.is_file():
+                alt = archive_dir / "frames" / fp.name
+                if alt.is_file():
+                    fp = alt
+            if fp.is_file() and fp.stat().st_size > 0:
+                t = round(float(item.get("t") or 0.0), 3)
+                found[str(fp.resolve())] = (t, str(fp))
+
+    fdir = archive_dir / "frames"
+    if fdir.is_dir():
+        for fp in fdir.iterdir():
+            if not fp.is_file() or fp.stat().st_size <= 0:
+                continue
+            m = re.match(r"^f(\d+(?:\.\d+)?)s\.(?:jpe?g|png)$", fp.name, re.I)
+            if m:
+                key = str(fp.resolve())
+                if key not in found:
+                    found[key] = (round(float(m.group(1)), 3), str(fp))
+
+    return sorted(found.values(), key=lambda x: x[0])
+
+
+def _norm_sub_text(s: str) -> str:
+    return re.sub(r"\s+", "", str(s or "")).lower()
+
+
+def _seg_fields(seg):
+    if isinstance(seg, dict):
+        return (
+            float(seg.get("from") if seg.get("from") is not None else seg.get("start") or 0.0),
+            float(seg.get("to") if seg.get("to") is not None else seg.get("end") or 0.0),
+            str(seg.get("content") if seg.get("content") is not None else seg.get("text") or "").strip(),
+        )
+    if isinstance(seg, (list, tuple)) and len(seg) >= 3:
+        return float(seg[0] or 0.0), float(seg[1] or 0.0), str(seg[2] or "").strip()
+    return 0.0, 0.0, ""
+
+
+def _match_segments_for_term(segments, term: str, max_hits: int = 3):
+    q = _norm_sub_text(term)
+    if not q:
+        return []
+    parsed = [_seg_fields(s) for s in (segments or [])]
+    parsed = [(f, to, txt) for (f, to, txt) in parsed if txt]
+
+    raw_hits = []
+    for f, to, txt in parsed:
+        if q in _norm_sub_text(txt):
+            mid = round((f + to) / 2.0, 2) if to >= f else round(f, 2)
+            raw_hits.append({"start": round(f, 2), "end": round(to, 2), "t": mid, "text": txt})
+
+    if not raw_hits:
+        for i in range(len(parsed) - 1):
+            f1, to1, t1 = parsed[i]
+            f2, to2, t2 = parsed[i + 1]
+            if q in _norm_sub_text(t1 + t2):
+                boundary = round(to1 if to1 > 0 else (f1 + to2) / 2.0, 2)
+                raw_hits.append({
+                    "start": round(f1, 2),
+                    "end": round(max(to1, to2), 2),
+                    "t": boundary,
+                    "text": f"{t1}{t2}",
+                })
+
+    deduped = []
+    for h in raw_hits:
+        if deduped and abs(h["t"] - deduped[-1]["t"]) < 3.0:
+            continue
+        deduped.append(h)
+        if len(deduped) >= max_hits:
+            break
+    return deduped
+
+
+def find_and_grab(
+    src,
+    outroot,
+    query_spec: str,
+    pad: float = 0.0,
+    crop_spec=None,
+    reuse_tol: float = 2.0,
+    max_per_term: int = 3,
+    gap: float = 0.5,
+):
+    """Locate terms in archived meta.json subtitle segments, reuse nearby frames or grab missing ones."""
+    terms = []
+    seen_terms = set()
+    for tok in re.split(r"[,，;；|]+", str(query_spec or "")):
+        tk = tok.strip()
+        if tk and tk not in seen_terms:
+            seen_terms.add(tk)
+            terms.append(tk)
+    if not terms:
+        raise ValueError("未提供有效检索词（示例：--find \"蓝牙版式,地理关系\"）")
+
+    crop_parsed = parse_crop_spec(crop_spec) if crop_spec else None
+    pad_val = float(pad or 0.0)
+    if math.isnan(pad_val) or math.isinf(pad_val) or pad_val < 0:
+        raise ValueError("--pad 不能为负数或无效值")
+
+    archive_dir = _resolve_archive_dir(src, Path(outroot))
+    meta = json.loads((archive_dir / "meta.json").read_text(encoding="utf-8"))
+    info = meta.get("info") if isinstance(meta.get("info"), dict) else {}
+    segments = info.get("segments") or meta.get("segments") or []
+    if not segments:
+        raise RuntimeError(f"档案中缺少带时间轴的字幕 segments: {archive_dir}")
+
+    existing = _collect_existing_frames(archive_dir, meta)
+    duration = float(info.get("duration") or (meta.get("probe") or {}).get("duration") or 0.0)
+
+    term_hits = {}
+    unmatched = []
+    target_pool = []
+    for term in terms:
+        hits = _match_segments_for_term(segments, term, max_hits=max_per_term)
+        if not hits:
+            unmatched.append(term)
+            continue
+        term_hits[term] = hits
+        for h in hits:
+            targets = expand_with_pad([h["t"]], pad_sec=pad_val, duration=duration)
+            h["target_points"] = targets
+            target_pool.extend(targets)
+
+    unique_targets = sorted(set(target_pool))
+    resolved_by_target = {}
+    missing_points = []
+    reused_files = set()
+    for tt in unique_targets:
+        best = min(existing, key=lambda item: abs(item[0] - tt)) if existing else None
+        if best is not None and abs(best[0] - tt) <= reuse_tol:
+            resolved_by_target[tt] = {"t": best[0], "target_t": tt, "file": best[1], "reused": True}
+            reused_files.add(best[1])
+        else:
+            missing_points.append(tt)
+
+    grabbed_files = set()
+    if missing_points:
+        origin_src = info.get("url") or meta.get("source") or ""
+        if not origin_src or Path(str(origin_src)) == archive_dir:
+            if not is_bili(str(src)) and not is_url(str(src)):
+                raise RuntimeError("档案缺少原始视频链接或路径（url/source），无法补抽缺失时刻")
+            origin_src = src
+        log(f"[--find] 复用 {len(reused_files)} 帧，补抽 {len(missing_points)} 个缺失时刻...")
+        grabbed = grab_at(
+            origin_src,
+            archive_dir.parent,
+            missing_points,
+            gap=gap,
+            name_override=archive_dir.name,
+        )
+        for gf in (grabbed.get("frames") or []):
+            gt = float(gf.get("t") or 0.0)
+            gpath = gf.get("file")
+            if gpath:
+                grabbed_files.add(gpath)
+            # Match back to closest requested missing point
+            cand_targets = [mp for mp in missing_points if mp not in resolved_by_target]
+            if cand_targets:
+                nearest_mp = min(cand_targets, key=lambda mp: abs(mp - gt))
+                if abs(nearest_mp - gt) <= max(reuse_tol, 2.5):
+                    resolved_by_target[nearest_mp] = {"t": gt, "target_t": nearest_mp, "file": gpath, "reused": False}
+        for mp in missing_points:
+            if mp not in resolved_by_target and (grabbed.get("frames") or []):
+                best_g = min(grabbed["frames"], key=lambda gf: abs(float(gf.get("t") or 0.0) - mp))
+                resolved_by_target[mp] = {
+                    "t": float(best_g.get("t") or 0.0),
+                    "target_t": mp,
+                    "file": best_g.get("file"),
+                    "reused": False,
+                }
+    else:
+        log(f"[--find] 全部 {len(reused_files)} 帧已命中现有截图（0 流量复用）")
+
+    crop_cache = {}
+    crops_all = []
+    matches = []
+    for term in terms:
+        if term not in term_hits:
+            continue
+        for h in term_hits[term]:
+            frames_out = []
+            for tt in h["target_points"]:
+                rec = resolved_by_target.get(tt)
+                if not rec or not rec.get("file"):
+                    continue
+                entry = dict(rec)
+                if crop_parsed:
+                    fp = entry["file"]
+                    if fp not in crop_cache:
+                        cp = crop_frame_file(fp, crop_parsed, archive_dir / "crops")
+                        crop_cache[fp] = cp
+                        crops_all.append(cp)
+                    entry["crop_file"] = crop_cache[fp]
+                frames_out.append(entry)
+            matches.append({
+                "term": term,
+                "t": h["t"],
+                "segment_start": h["start"],
+                "segment_end": h["end"],
+                "segment_text": h["text"],
+                "frames": frames_out,
+            })
+
+    return {
+        "ok": True,
+        "mode": "find",
+        "name": archive_dir.name,
+        "out_dir": str(archive_dir),
+        "terms": terms,
+        "crop": crop_spec,
+        "pad": pad_val,
+        "reused_count": len(reused_files),
+        "grabbed_count": len(grabbed_files),
+        "matches": matches,
+        "unmatched_terms": unmatched,
+        "crops": crops_all,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="视频关键帧提取（分块变化检测 + 稳态选点 + 自动横竖屏联系表）")
-    ap.add_argument("source", help="视频文件路径或 URL")
+    ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find）")
     ap.add_argument("-o", "--out", default=str(DEFAULT_OUT), help="输出根目录")
     ap.add_argument("--max-frames", type=int, default=60)
     ap.add_argument("--min-gap", type=float, default=8.0)
@@ -991,6 +1388,9 @@ def main():
     ap.add_argument("--fps", type=float, default=3.0, help="探路采样帧率")
     ap.add_argument("--gap", type=float, default=0.5, help="B站取帧间隔秒数")
     ap.add_argument("--at", default=None, help="按指定时间点补抽原图（逗号分隔，支持秒数或 mm:ss，如 02:40,165.5），跳过全片探路")
+    ap.add_argument("--find", default=None, help="在已归档字幕 segments 中反查可疑词精确时间并优先复用或补抽原帧（逗号分隔）")
+    ap.add_argument("--pad", type=float, default=0.0, help="配合 --at 或 --find，在目标时刻前后扩展 ±N 秒包络帧")
+    ap.add_argument("--crop", default=None, help="配合 --at 或 --find 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐（直接取变化峰值）")
     ap.add_argument("--dry", action="store_true", help="只检测不取帧")
     ap.add_argument("--force", action="store_true", help="已有帧也重跑")
@@ -1001,13 +1401,27 @@ def main():
     prev_log_mode = _LOG_TO_STDERR
     _LOG_TO_STDERR = bool(a.json)
     try:
+        if a.at is not None and a.find is not None:
+            raise RuntimeError("--at 与 --find 不能同时使用，请二选一")
+
         src = bc.extract_source(a.source)
+        if a.find is not None:
+            res = find_and_grab(src, Path(a.out), a.find, pad=a.pad, crop_spec=a.crop, gap=a.gap)
+            if a.json:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                log(
+                    f"[--find] 命中 {len(res['matches'])} 条 | 复用 {res['reused_count']} 帧 / 补抽 {res['grabbed_count']} 帧"
+                    + (f" | 未命中: {','.join(res['unmatched_terms'])}" if res["unmatched_terms"] else "")
+                )
+            return 0
+
         if a.at is not None:
             try:
                 ts = parse_timestamps(a.at)
             except ValueError as e:
                 raise RuntimeError(str(e))
-            res = grab_at(src, Path(a.out), ts, gap=a.gap)
+            res = grab_at(src, Path(a.out), ts, gap=a.gap, pad=a.pad, crop_spec=a.crop)
             if a.json:
                 print(json.dumps({
                     "ok": True,
@@ -1016,6 +1430,7 @@ def main():
                     "out_dir": res["out_dir"],
                     "points": res["points"],
                     "frames": res["frames"],
+                    "crops": res.get("crops") or [],
                     "frame_count": len(res["frames"]),
                     "duration": res["duration"],
                 }, ensure_ascii=False))
@@ -1051,11 +1466,11 @@ def main():
             }
             print(json.dumps(payload, ensure_ascii=False))
         return 0
-    except (RuntimeError, bc.BiliError, subprocess.TimeoutExpired) as e:
+    except (ValueError, RuntimeError, bc.BiliError, subprocess.TimeoutExpired) as e:
         if a.json:
             print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
         else:
-            print(f"[失败] {e}", file=sys.stderr)
+            bc.safe_print(f"[失败] {e}", stream=sys.stderr)
         return 1
     finally:
         _LOG_TO_STDERR = prev_log_mode
