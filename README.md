@@ -139,8 +139,8 @@ python scripts/bili_login.py
 python scripts/bili_login.py --check
 ```
 
-- 凭证自动保存至 `~/.bilibili-cli/credential.json`（可用 `BILIBILI_CRED_PATH` 覆盖），**全程不在终端输出任何 Cookie 密钥**。
-- **Agent 非阻塞模式**：支持 `--check --json` → `--start --json`（返回二维码图片路径与 `qrcode_key`）→ `--poll <key> --json` 完成登录。
+- 凭证自动保存至 `~/.bilibili-cli/credential.json`（可用 `BILIBILI_CRED_PATH` 覆盖），**扫码时会自动补齐并落盘 `buvid3 / buvid4 / b_nut` 设备指纹**，**全程不在终端输出任何 Cookie 密钥**。
+- **Agent 非阻塞模式**：支持 `--check --json` → `--start --json`（返回二维码图片路径与 `qrcode_key`；纯文本终端环境可加 `--ascii` 将二维码输出到 `stderr`）→ `--poll <key> --json` 完成登录。
 
 <details>
 <summary>服务器 / 容器等无交互环境：环境变量或手动 JSON 凭证</summary>

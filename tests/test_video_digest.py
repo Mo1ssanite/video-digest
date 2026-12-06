@@ -452,9 +452,10 @@ class TestBiliLogin(VideoDigestTestBase):
         self.assertEqual(rc_chk, 0)
         chk = json.loads(buf_chk.getvalue().strip())
         self.assertTrue(chk["ok"])
+        self.assertEqual(chk["status"], "not_logged_in")
         self.assertFalse(chk["logged_in"])
 
-        # 9b. --start --json -> generates real PNG QR & returns qrcode_key
+        # 9b. --start --json -> generates real PNG QR & keeps stderr clean; --ascii emits ASCII QR to stderr
         qr_file = Path(self.tmp) / "qr_test.png"
 
         class FakeGenOpener:
@@ -480,19 +481,34 @@ class TestBiliLogin(VideoDigestTestBase):
                 return Resp()
 
         buf_start = io.StringIO()
+        buf_start_err = io.StringIO()
         with mock.patch("bili_login._make_opener", return_value=(None, FakeGenOpener())), \
              mock.patch.object(sys, "argv", [
                  "bili_login.py", "--start", "--qr-out", str(qr_file), "--json",
              ]), \
              contextlib.redirect_stdout(buf_start), \
-             contextlib.redirect_stderr(io.StringIO()):
+             contextlib.redirect_stderr(buf_start_err):
             rc_start = bl.main()
         self.assertEqual(rc_start, 0)
         start_res = json.loads(buf_start.getvalue().strip())
         self.assertTrue(start_res["ok"])
         self.assertEqual(start_res["qrcode_key"], "key123456")
         self.assertEqual(start_res["qr_path"], str(qr_file))
+        self.assertEqual(buf_start_err.getvalue(), "")
         self.assertTrue(qr_file.exists() and qr_file.stat().st_size > 100)
+
+        buf_start_asc = io.StringIO()
+        buf_start_asc_err = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(None, FakeGenOpener())), \
+             mock.patch.object(sys, "argv", [
+                 "bili_login.py", "--start", "--qr-out", str(qr_file), "--json", "--ascii",
+             ]), \
+             contextlib.redirect_stdout(buf_start_asc), \
+             contextlib.redirect_stderr(buf_start_asc_err):
+            rc_start_asc = bl.main()
+        self.assertEqual(rc_start_asc, 0)
+        self.assertTrue(json.loads(buf_start_asc.getvalue().strip())["ok"])
+        self.assertTrue(len(buf_start_asc_err.getvalue().strip()) > 100)
 
         # Pre-seed old credential file to verify .bak backup on overwrite
         cred_path.parent.mkdir(parents=True, exist_ok=True)
@@ -544,6 +560,8 @@ class TestBiliLogin(VideoDigestTestBase):
                     )
                     real_jar.extract_cookies(resp, req)
                     return resp
+                if "finger/spi" in url:
+                    return FakePollResp({"code": 0, "data": {"b_3": "TESTB3UUID", "b_4": "TESTB4VAL"}})
                 if "web-interface/nav" in url:
                     return FakePollResp({"code": 0, "data": {"isLogin": True, "uname": "TestUser", "mid": 42}})
                 raise AssertionError(f"unexpected url: {url}")
@@ -564,11 +582,14 @@ class TestBiliLogin(VideoDigestTestBase):
         self.assertTrue(poll_res["logged_in"])
         self.assertEqual(poll_res["uname"], "TestUser")
         self.assertEqual(poll_res["mid"], 42)
-        # Credential saved & old backed up
+        # Credential saved (with buvid3/buvid4/b_nut) & old backed up
         saved = json.loads(cred_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["sessdata"], secret_sess)
         self.assertEqual(saved["bili_jct"], secret_jct)
         self.assertEqual(saved["ac_time_value"], secret_rt)
+        self.assertEqual(saved["buvid3"], "TESTB3UUIDinfoc")
+        self.assertEqual(saved["buvid4"], "TESTB4VAL")
+        self.assertTrue(str(saved["b_nut"]).isdigit())
         bak_path = Path(str(cred_path) + ".bak")
         self.assertTrue(bak_path.exists())
         self.assertEqual(json.loads(bak_path.read_text(encoding="utf-8"))["sessdata"], "OLD_SECRET_VAL")
@@ -579,6 +600,44 @@ class TestBiliLogin(VideoDigestTestBase):
         self.assertNotIn(secret_sess, combined_logs)
         self.assertNotIn(secret_jct, combined_logs)
         self.assertNotIn(secret_rt, combined_logs)
+
+        # 9c-2. /spi failure does not block poll_login save; --check reports expired when nav isLogin=False
+        jar_spi_fail = http.cookiejar.CookieJar()
+        cred_path2 = Path(self.tmp) / "cred" / "credential2.json"
+
+        class FakeSpiFailOpener:
+            def open(self, req, timeout=20):
+                url = req.full_url
+                if "qrcode/poll" in url:
+                    resp = FakePollResp(
+                        {"code": 0, "data": {"code": 0, "refresh_token": "RT2"}},
+                        set_cookies=[f"SESSDATA=SESS2; Path=/; Domain=.bilibili.com"],
+                    )
+                    jar_spi_fail.extract_cookies(resp, req)
+                    return resp
+                if "finger/spi" in url:
+                    raise OSError("spi timeout")
+                if "web-interface/nav" in url:
+                    return FakePollResp({"code": 0, "data": {"isLogin": False}})
+                raise AssertionError(f"unexpected url: {url}")
+
+        with mock.patch("bili_login._make_opener", return_value=(jar_spi_fail, FakeSpiFailOpener())):
+            rc_fail_spi, res_fail_spi = bl.poll_login("key_spi_fail", wait_sec=5, cred_path=cred_path2)
+        self.assertEqual(rc_fail_spi, 0)
+        self.assertTrue(res_fail_spi["ok"])
+        self.assertTrue(cred_path2.exists())
+
+        buf_chk_exp = io.StringIO()
+        with mock.patch("bili_login._make_opener", return_value=(jar_spi_fail, FakeSpiFailOpener())), \
+             mock.patch.object(sys, "argv", ["bili_login.py", "--check", "--cred-out", str(cred_path2), "--json"]), \
+             contextlib.redirect_stdout(buf_chk_exp), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_chk_exp = bl.main()
+        self.assertEqual(rc_chk_exp, 0)
+        chk_exp = json.loads(buf_chk_exp.getvalue().strip())
+        self.assertTrue(chk_exp["ok"])
+        self.assertFalse(chk_exp["logged_in"])
+        self.assertEqual(chk_exp["status"], "expired")
 
         # 9d. --poll expired (86038) -> exits 2 and deletes QR PNG
         exp_qr = Path(self.tmp) / "exp.png"
@@ -725,19 +784,59 @@ class TestBiliEnhancements(VideoDigestTestBase):
             bc.wbi_sign_params({"bvid": "BV1xx", "foo": "a!b'c(d)*"}, mkey, wts=1700000000),
         )
 
-        # 12b. ensure_anon_cookie fetches spi once & caches; leaves real cookie untouched
-        self.assertEqual(bc.ensure_anon_cookie("SESSDATA=real"), "SESSDATA=real")
+        # 12b. ensure_anon_cookie fetches spi once & caches; fills missing buvid3 for SESSDATA without leaking SESSDATA to cache
+        self.assertEqual(
+            bc.ensure_anon_cookie("SESSDATA=real; buvid3=EXISTinfoc"),
+            "SESSDATA=real; buvid3=EXISTinfoc",
+        )
         orig_cache = bc._ANON_BUVID_CACHE
         bc._ANON_BUVID_CACHE = None
         try:
             with mock.patch("bili_common.api", return_value={"code": 0, "data": {"b_3": "B3X", "b_4": "B4Y"}}) as m_spi:
-                ck1 = bc.ensure_anon_cookie("")
+                ck1 = bc.ensure_anon_cookie("SESSDATA=real")
                 ck2 = bc.ensure_anon_cookie("")
-            self.assertEqual(ck1, "buvid3=B3X; buvid4=B4Y")
-            self.assertEqual(ck2, ck1)
+            self.assertIn("SESSDATA=real", ck1)
+            self.assertIn("buvid3=B3Xinfoc", ck1)
+            self.assertIn("buvid4=B4Y", ck1)
+            self.assertIn("b_nut=", ck1)
+            self.assertNotIn("SESSDATA", bc._ANON_BUVID_CACHE)
+            self.assertNotIn("SESSDATA", ck2)
+            self.assertIn("buvid3=B3Xinfoc", ck2)
             self.assertEqual(m_spi.call_count, 1)
+
+            # Graceful fallback when /spi fails
+            bc._ANON_BUVID_CACHE = None
+            with mock.patch("bili_common.api", side_effect=OSError("network down")):
+                self.assertEqual(bc.ensure_anon_cookie("SESSDATA=real"), "SESSDATA=real")
+                self.assertEqual(bc.ensure_anon_cookie(""), "")
         finally:
             bc._ANON_BUVID_CACHE = orig_cache
+
+        # 12b-2. -352 risk control detection & early stop in get_subtitles_full()
+        class FakeRiskResp:
+            def read(self):
+                return json.dumps({"code": -352, "message": "风控校验失败"}).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with mock.patch("urllib.request.urlopen", return_value=FakeRiskResp()) as m_open:
+            risk_res = bc.api("https://api.bilibili.com/x/player/v2?bvid=BV1xx&cid=1", retries=2)
+        self.assertTrue(risk_res.get("_risk_controlled"))
+        self.assertEqual(risk_res.get("code"), -352)
+        self.assertEqual(m_open.call_count, 1)
+
+        sub_warns = []
+        with mock.patch("bili_common.api", return_value={"code": -352, "_risk_controlled": True}) as m_sub_api:
+            stext, slabel, slan, ssegs = bc.get_subtitles_full(
+                "BV1xx", 123, cookie="SESSDATA=real", warn_fn=sub_warns.append
+            )
+        self.assertEqual((stext, slabel, slan, ssegs), ("", "无字幕", "", []))
+        self.assertEqual(m_sub_api.call_count, 1)
+        self.assertTrue(any("-352" in w for w in sub_warns))
 
         # 12c. get_chapters, get_official_summary (valid & -504), and get_top_comments (pinned + hot dedupe)
         with mock.patch("bili_common.wbi_api", return_value={

@@ -3,7 +3,7 @@ name: video-digest
 description: |
   让 AI Agent 真正「看懂」视频：提取元数据 + 平台字幕 + 关键画面帧与自适应横竖屏联系表，输出结构化 Markdown 档案与 JSON 路径清单。
   支持 B 站（含 ?p=N 分集，360p 探路 + 1080p 按需 Range 取帧，不下整段）、本地视频、以及其他视频站点（需 yt-dlp）。
-  默认免转录、免登录即可运行公开视频：优先读平台字幕与画面内嵌硬字幕。
+  默认免转录、免登录即可运行公开视频：优先读平台字幕与画面内嵌硬字幕；扫码登录可解锁 B 站 AI 字幕与 1080p 流。
   Triggers: 看这条视频, 看视频, 视频档案, 这条视频讲了什么, 视频总结, 抽帧, 画面帧,
   视频截图, 关键帧, 联系表, 字幕提取, video digest, analyze video, watch video
 ---
@@ -31,10 +31,12 @@ description: |
 
 ## 2. Agent 标准工作流
 
-> **首次运行前自检**：本技能依赖 `ffmpeg` / `ffprobe`。如果执行脚本时报错提示缺少 `ffmpeg`（普通用户的电脑默认通常未预装），先征得用户同意，再按系统代跑一行安装命令（Windows 装完后如提示找不到，开新终端窗口刷新 `PATH` 即可）：
-> - Windows：`winget install Gyan.FFmpeg`
-> - macOS：`brew install ffmpeg`
-> - Linux：`sudo apt install ffmpeg`
+> **首次运行前自检**：
+> 1. **轻量 Python 依赖**：在技能目录执行 `python -m pip install -r requirements.txt`（仅安装 `numpy`、`Pillow`、`qrcode` 三个轻量包；**不要默认安装 `faster-whisper`**）。
+> 2. **`ffmpeg` / `ffprobe`**：如果执行脚本时报错提示缺少 `ffmpeg`（普通用户的电脑默认通常未预装），先征得用户同意，再按系统代跑一行安装命令（Windows 装完后如提示找不到，开新终端窗口刷新 `PATH` 即可）：
+>    - Windows：`winget install Gyan.FFmpeg`
+>    - macOS：`brew install ffmpeg`
+>    - Linux：`sudo apt install ffmpeg`
 
 1. **运行脚本并加 `--json`**（相对本 Skill 目录执行）：
    ```bash
@@ -87,11 +89,14 @@ description: |
    ```bash
    python scripts/bili_login.py --check --json
    ```
-2. **生成二维码图片（非阻塞，立即返回）**：
+   若返回 `status: "expired"`，说明本地凭证已失效，需按下面步骤重新扫码。
+2. **生成二维码并交付给用户扫码（按宿主能力选择）**：
    ```bash
    python scripts/bili_login.py --start --json
    ```
-   把返回的 `qr_path` 二维码图片展示给用户（或让用户打开查看），请用户用 B 站手机 App 扫码并确认。
+   - **宿主支持发图**：直接把返回的 `qr_path` 二维码图片展示给用户。
+   - **本地环境但宿主不支持发图**：提示用户直接打开 `qr_path` 路径下的本地图片，或在终端运行交互式 `python scripts/bili_login.py`。
+   - **纯文本远端 / 无图形界面**：改用 `python scripts/bili_login.py --start --json --ascii`，从 `stderr` 获取 ASCII 方块二维码并用等宽代码块展示（避免折行变形）。**不要**让用户直接在电脑浏览器打开 `qr_url`（该链接仅供 B 站 App 扫码器或转成二维码图片识别）。
 3. **轮询完成登录并落盘**：
    ```bash
    python scripts/bili_login.py --poll <qrcode_key> --qr-path <qr_path> --json

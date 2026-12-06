@@ -29,6 +29,7 @@ import bili_common as bc
 
 PASSPORT_BASE = "https://passport.bilibili.com/x/passport-login/web/qrcode"
 NAV_URL = "https://api.bilibili.com/x/web-interface/nav"
+SPI_URL = "https://api.bilibili.com/x/frontend/finger/spi"
 
 
 def _make_opener(jar=None):
@@ -117,7 +118,7 @@ def generate_qr(qr_out=None, render_ascii=False, log_stream=None):
         if render_ascii and log_stream is not None:
             _print_ascii_qr(qr_url, log_stream)
     except ImportError:
-        qr_hint = "未安装 qrcode 库（pip install qrcode），请直接访问 qr_url 或安装后重试"
+        qr_hint = "未安装 qrcode 或 Pillow（请执行 python -m pip install -r requirements.txt），或使用已有环境后重试"
 
     return {
         "qrcode_key": qrcode_key,
@@ -167,6 +168,7 @@ def check_login(cred_path=None):
         return {
             "ok": True,
             "mode": "check",
+            "status": "not_logged_in",
             "logged_in": False,
             "uname": "",
             "mid": None,
@@ -178,17 +180,30 @@ def check_login(cred_path=None):
         return {
             "ok": False,
             "mode": "check",
+            "status": "error",
             "logged_in": False,
             "cred_path": str(target),
             "error": str(e)[:200],
         }
+    if info["logged_in"]:
+        return {
+            "ok": True,
+            "mode": "check",
+            "status": "ok",
+            "logged_in": True,
+            "uname": info["uname"],
+            "mid": info["mid"],
+            "cred_path": str(target),
+        }
     return {
         "ok": True,
         "mode": "check",
-        "logged_in": info["logged_in"],
-        "uname": info["uname"],
-        "mid": info["mid"],
+        "status": "expired",
+        "logged_in": False,
+        "uname": "",
+        "mid": None,
         "cred_path": str(target),
+        "hint": "凭证已失效，请重新运行 python scripts/bili_login.py 扫码登录",
     }
 
 
@@ -238,6 +253,22 @@ def poll_login(
                     "status": "missing_cookie",
                     "error": "扫码确认成功但响应未包含有效会话 Cookie",
                 }
+            if not cred.get("buvid3") or not cred.get("buvid4"):
+                try:
+                    spi = _api_get(opener, SPI_URL, timeout=10)
+                    spi_data = (spi or {}).get("data") or {}
+                    b3 = str(spi_data.get("b_3") or "").strip()
+                    b4 = str(spi_data.get("b_4") or "").strip()
+                    if b3 and not b3.endswith("infoc"):
+                        b3 += "infoc"
+                    if b3 and not cred.get("buvid3"):
+                        cred["buvid3"] = b3
+                    if b4 and not cred.get("buvid4"):
+                        cred["buvid4"] = b4
+                except Exception:
+                    _log("[提示] 暂未获取到设备指纹 buvid3/buvid4，后续请求将自动兜底补齐")
+            if (cred.get("buvid3") or cred.get("buvid4")) and not cred.get("b_nut"):
+                cred["b_nut"] = str(int(time.time()))
             save_credential(cred, target)
             if not keep_qr:
                 _unlink_quiet(cleanup_target)
@@ -293,6 +324,7 @@ def main():
     ap.add_argument("--qr-path", default=None, help="--poll 时传入临时二维码路径以便成功后自动清理")
     ap.add_argument("--cred-out", default=None, help="指定凭证保存路径（默认 ~/.bilibili-cli/credential.json）")
     ap.add_argument("--keep-qr", action="store_true", help="登录成功或过期后保留临时二维码图片")
+    ap.add_argument("--ascii", action="store_true", help="强制输出终端 ASCII 二维码（配合 --start --json 时输出到 stderr）")
     ap.add_argument("--json", action="store_true", help="以 JSON 输出到 stdout（人类日志走 stderr）")
     a = ap.parse_args()
 
@@ -313,6 +345,8 @@ def main():
             else:
                 if res.get("logged_in"):
                     _log(f"已登录 B 站：{res.get('uname')} (mid={res.get('mid')}) | 凭证: {res.get('cred_path')}")
+                elif res.get("status") == "expired":
+                    _log(f"B 站登录凭证已失效，请重新运行 python scripts/bili_login.py 扫码登录（凭证路径: {res.get('cred_path')}）")
                 elif res.get("ok"):
                     _log(f"当前未登录 B 站（凭证路径: {res.get('cred_path')}）")
                 else:
@@ -320,7 +354,7 @@ def main():
             return 0 if res.get("ok") else 1
 
         if a.start:
-            qr = generate_qr(qr_out=a.qr_out, render_ascii=not a.json, log_stream=log_stream)
+            qr = generate_qr(qr_out=a.qr_out, render_ascii=(not a.json) or bool(a.ascii), log_stream=log_stream)
             payload = {"ok": True, "mode": "start", **qr}
             if a.json:
                 _emit(payload)
@@ -352,7 +386,7 @@ def main():
             return rc
 
         # Default interactive mode: generate + show ASCII/PNG + poll
-        qr = generate_qr(qr_out=a.qr_out, render_ascii=not a.json, log_stream=log_stream)
+        qr = generate_qr(qr_out=a.qr_out, render_ascii=(not a.json) or bool(a.ascii), log_stream=log_stream)
         if qr.get("qr_path"):
             _log(f"QR_READY {qr['qr_path']}")
         if qr.get("hint"):

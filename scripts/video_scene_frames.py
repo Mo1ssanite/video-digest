@@ -45,11 +45,11 @@ def log(msg):
 
 
 def _cookie():
-    """Lazy-load optional Bilibili cookie; falls back to anonymous buvid3/buvid4 via /spi."""
+    """Lazy-load optional Bilibili cookie; auto-fill buvid3/buvid4/b_nut via /spi if missing."""
     global _COOKIE
     if _COOKIE is None:
         _, ck = bc.load_cred_optional()
-        _COOKIE = ck or bc.ensure_anon_cookie("")
+        _COOKIE = bc.ensure_anon_cookie(ck)
     return _COOKIE
 
 

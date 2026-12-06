@@ -280,6 +280,8 @@ def api(
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 raw = r.read().decode("utf-8", errors="replace")
             data = json.loads(raw)
+            if isinstance(data, dict) and data.get("code") == -352:
+                return {**data, "_risk_controlled": True}
             if isinstance(data, dict) and data.get("code") == -799:
                 if i < retries:
                     wait_s = _cooldown_seconds(rate_limit_cooldown)
@@ -501,13 +503,20 @@ def playurl_dash(bvid, cid, cookie="", qn=1080):
         params,
         cookie=cookie,
     )
+    risk = isinstance(d, dict) and (d.get("_risk_controlled") or d.get("code") == -352)
     if not isinstance(d, dict) or d.get("code") != 0:
         d = api(
             "https://api.bilibili.com/x/player/playurl"
             "?bvid=%s&cid=%s&qn=%d&fnval=4048&fnver=0&fourk=1" % (bvid, cid, qn),
             cookie,
         )
+        risk = risk or (isinstance(d, dict) and (d.get("_risk_controlled") or d.get("code") == -352))
     if not isinstance(d, dict) or d.get("code") != 0:
+        if risk:
+            print(
+                "[warn] B 站播放地址接口触发 -352 风控（请检查 buvid3 或重新运行 bili_login.py 扫码）",
+                file=sys.stderr,
+            )
         return None
     return (d.get("data") or {}).get("dash")
 
@@ -862,31 +871,58 @@ def line_at(segs, t, span=6.0, max_len=64):
     return text
 
 
-def ensure_anon_cookie(cookie: str = "") -> str:
-    """Return user cookie if present, else fetch & cache anonymous buvid3/buvid4 via /spi."""
-    global _ANON_BUVID_CACHE
-    if cookie:
-        return cookie
-    if _ANON_BUVID_CACHE is not None:
-        return _ANON_BUVID_CACHE
+def _has_cookie_key(cookie: str, name: str) -> bool:
+    return bool(re.search(rf"(?:^|;\s*){re.escape(name)}=[^;\s]+", cookie or ""))
+
+
+def fetch_bili_fingerprint(cookie: str = "", timeout: int = 10) -> dict:
+    """Fetch buvid3/buvid4/b_nut device fingerprint via /x/frontend/finger/spi."""
     try:
-        d = api("https://api.bilibili.com/x/frontend/finger/spi", retries=1, timeout=10)
+        d = api("https://api.bilibili.com/x/frontend/finger/spi", cookie=cookie, retries=1, timeout=timeout)
         if isinstance(d, dict) and d.get("code") == 0:
             data = d.get("data") or {}
             b3 = str(data.get("b_3") or "").strip()
             b4 = str(data.get("b_4") or "").strip()
-            parts = []
-            if b3:
-                parts.append(f"buvid3={b3}")
-            if b4:
-                parts.append(f"buvid4={b4}")
-            ck = "; ".join(parts)
-            if ck:
-                _ANON_BUVID_CACHE = ck
-                return ck
+            if b3 and not b3.endswith("infoc"):
+                b3 += "infoc"
+            if b3 or b4:
+                out = {"b_nut": str(int(time.time()))}
+                if b3:
+                    out["buvid3"] = b3
+                if b4:
+                    out["buvid4"] = b4
+                return out
     except Exception:
         pass
-    return ""
+    return {}
+
+
+def ensure_anon_cookie(cookie: str = "") -> str:
+    """Ensure cookie contains buvid3/buvid4/b_nut; fetch & cache fingerprint via /spi when missing."""
+    global _ANON_BUVID_CACHE
+    ck_in = (cookie or "").strip()
+    if ck_in and _has_cookie_key(ck_in, "buvid3"):
+        return ck_in
+
+    fp_str = _ANON_BUVID_CACHE
+    if fp_str is None:
+        fp = fetch_bili_fingerprint(ck_in)
+        parts = [f"{k}={fp[k]}" for k in ("buvid3", "buvid4", "b_nut") if fp.get(k)]
+        fp_str = "; ".join(parts)
+        if fp_str:
+            _ANON_BUVID_CACHE = fp_str
+
+    if not ck_in:
+        return fp_str or ""
+    if not fp_str:
+        return ck_in
+
+    extra = []
+    for seg in fp_str.split("; "):
+        key = seg.split("=", 1)[0].strip()
+        if key and not _has_cookie_key(ck_in, key):
+            extra.append(seg)
+    return f"{ck_in}; {'; '.join(extra)}" if extra else ck_in
 
 
 def extract_wbi_key(img_url: str, sub_url: str) -> str:
@@ -1093,6 +1129,13 @@ def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None):
                     "https://api.bilibili.com/x/player/v2?bvid=%s&cid=%s" % (bvid, cid),
                     cookie,
                 )
+            if isinstance(d, dict) and (d.get("_risk_controlled") or d.get("code") == -352):
+                msg = "    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）"
+                if warn_fn:
+                    warn_fn(msg)
+                else:
+                    print(msg, file=sys.stderr)
+                return "", "无字幕", "", []
             if not isinstance(d, dict) or d.get("code") != 0:
                 continue
             subs = ((d.get("data") or {}).get("subtitle") or {}).get("subtitles") or []

@@ -354,7 +354,7 @@ def main():
         if vsf.is_bili(src):
             _, raw_cookie = bc.load_cred_optional()
             is_anonymous_bili = not bool(raw_cookie)
-            effective_cookie = raw_cookie or bc.ensure_anon_cookie("")
+            effective_cookie = bc.ensure_anon_cookie(raw_cookie)
             if effective_cookie:
                 vsf._COOKIE = effective_cookie
             info, bili_view = gather_bili(
