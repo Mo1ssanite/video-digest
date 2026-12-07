@@ -33,60 +33,27 @@ description: |
 
 ## 2. Agent 标准工作流
 
-> **首次运行前自检**：
-> 1. **轻量 Python 依赖**：在技能目录执行 `python -m pip install -r requirements.txt`（仅安装 `numpy`、`Pillow`、`qrcode` 三个轻量包；**不要默认安装 `faster-whisper`**）。
-> 2. **`ffmpeg` / `ffprobe`**：如果执行脚本时报错提示缺少 `ffmpeg`（普通用户的电脑默认通常未预装），先征得用户同意，再按系统代跑一行安装命令（Windows 装完后如提示找不到，开新终端窗口刷新 `PATH` 即可）：
->    - Windows：`winget install Gyan.FFmpeg`
->    - macOS：`brew install ffmpeg`
->    - Linux：`sudo apt install ffmpeg`
+> **首次自检**：先在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若脚本报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
 
-1. **运行脚本并加 `--json`**（相对本 Skill 目录执行）：
+1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`、App 整段分享口令、抖音视频与免 `ffmpeg` 图文、本地文件；`-o` 或 `VIDEO_DIGEST_OUT` 指定输出目录，默认 `./video-digest-out`）：
    ```bash
-   python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx" --json
-   ```
-   多 P 视频直接带 `?p=N`：
-   ```bash
-   python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx?p=2" --json
-   ```
-   本地视频、抖音（支持视频与图文笔记，其中图文无需 `ffmpeg`）或其它平台链接：
-   ```bash
-   python scripts/video_digest.py "https://v.douyin.com/Example123/" --json
+   python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx" --json      # 分集加 ?p=N
+   python scripts/video_digest.py "https://v.douyin.com/Example123/" --json           # 或整段分享口令
    python scripts/video_digest.py "/path/to/video.mp4" --json
    ```
-   支持传入手机 App 直接复制的**整段分享口令**（含标题、emoji 与短链文本），脚本会自动提取其中的视频/图文链接；系统按全时长自适应调节参数（60s 内短片封顶 8～18 帧且小体积自动单流直拉，20m+ 长片阶梯放宽至 54/72/90 帧并降低探路采样 fps、分段局部归一化防后半段漏帧）。
-   可用 `-o <输出根目录>` 或环境变量 `VIDEO_DIGEST_OUT` 指定输出位置（默认 `./video-digest-out`）。
+   全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。
 
-2. **解析 stdout JSON**：
-   脚本会把所有人类进度日志打印到 `stderr`，`stdout` 只输出一行干净的 JSON，包含：
-   - `index_md`：完整档案路径
-   - `contact_sheets`：联系表图片路径列表（自动识别横屏 / 竖屏；默认限制横屏最高 `3×3` ≤ `1920×1080`、竖屏最高 `3×2` ≤ `1350×1600`，尾页自动收紧且带大号 `mm:ss.s` 时间戳，对 Flash 档位视觉模型同样清晰）
-   - `sheet_layout`：联系表布局（`orientation` / `cols` / `rows`）
-   - `subtitle_strips`：可选硬字幕校对条带竖拼图路径列表（仅当无人工字幕且本地探路流检测到底部硬字幕时自动生成，0 额外流量，最多 3 张）
-   - `frame_count`、`subtitle_source`、`subtitle_chars`
+2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`。
 
-3. **先读联系表，再按需回读高清原帧**：
-   - 先用读图工具读取 `contact_sheets` 中的拼图，快速浏览全片视觉节奏，并记住需要看清小字的格子的时间戳。
-   - **若返回了 `subtitle_strips`**（仅在 AI 字幕或无字幕且检测到画面底部有烧录硬字幕时，由本地 360p 探路流零额外流量自动拼出，每张装 ≤ 16 句、最多 3 张），可直接顺手通扫完成整片双字幕互校；若原片底部实为静态/装饰文字误触，忽略即可（或下次传 `--no-subtitle-strip` 关闭）。发现极小字号发糊时再走下方 `--find --crop bottom` 从 1080p 流按需补抽。
-   - 再去 `frames/` 目录读取对应时间戳的原尺寸图片（如 `f00157.67s.jpg`），避免把几十张大图一次性塞进上下文。
-   - **长视频（`≥ 20 分钟` 或字幕 `≥ 8000 字`，JSON 返回 `is_long_video: true`）渐进式精读 SOP**：
-     1. 先只读 `index.md` 头部与自动生成的 `## 分段导航（长视频导读）` 表格（按章节或 10/15 分钟切片，标注每段对应联系表文件名、帧数与精确字幕行号 `Lx–Ly`）；
-     2. 用文件行范围读取逐段消化长字幕并对照该段联系表，避免一次性吞下数万字发生“中间遗忘”；
-     3. 发现导航表中某段标注了 `可 --range 下钻`，或正文提到高密度推导/代码演示但首遍仅少数帧覆盖时，调用 `--range 35:00-55:00 --json` 零整片重下对该区间局部高密度补抽，直接看新生成的 `sheets/range_*.jpg` 与返回的 `transcript_excerpt`。
-   - 配合读取 `index_md` 获取分段字幕、简介、视频章节目录、评论区精选（置顶/高赞常含课代表总结与勘误）、B 站官方 AI 总结（已单独标注来源，引用前需核对原片）以及带时间戳的帧上下文。
-   - **AI 字幕画字互校红线（`subtitle_source == "AI字幕"` 时适用）**：
-     - 凡遇以下 **4 类高危信号** 之一，在向用户下结论或引用专有信息前，**优先核对画面、不得凭空脑补**：
-       1. 明显同音生造词或语意突兀词（如「蓝牙版式」「万元辅」）；
-       2. 畸形中英混拼或疑似英文专有名词误识（如「就想要这ROPIC」）；
-       3. 影响结论的关键数字、命令参数、公式、项目名或人名；
-       4. 评论区置顶或高赞提示的 UP/课代表勘误。
-     - **省 Token 批处理原则**：不要逐句校对；将通篇发现的 2～5 个可疑词合并进**一次** `--find` 调用批量取证（附近 `≤ 2s` 已有截图时 0 流量秒级复用，可配合 `--crop bottom` 看清底部硬字幕、或 `--pad 1.5` 防翻页扑空）：
-       ```bash
-       python scripts/video_scene_frames.py <out_dir_或_src> --find "词1,词2,词3" --crop bottom --json
-       ```
-     - 若已知确切秒数或核对无字幕画面，也可用 `--at 02:40,02:45 --pad 1.0 --crop bottom --json` 定点补抽（约 2 秒完成，不重扫全片）。
+3. **渐进式阅读与画字互校**：
+   - **看图顺序**：先看 `contact_sheets` 把握全片节奏，再按需读 `frames/` 中对应秒数原图；若返回 `subtitle_strips` 可顺手通扫硬字幕（误触装饰条忽略即可，下次加 `--no-subtitle-strip`）。
+   - **长视频（`is_long_video: true`）**：先读 `index.md` 头部与 `## 分段导航` 表格，按标注的精确行号分段读字幕配对应联系表（避免一次吞数万字遗忘）；高密或稀疏段用 `--range 35:00-55:00 --json` 零整片重下局部加密。
+   - **AI 字幕互校红线（`subtitle_source == "AI字幕"`）**：凡遇①同音生造/语意突兀词、②中英混拼/专有名词疑似误识、③关键数字/命令/公式/人名、④置顶热评勘误，**优先核对画面不得脑补**；将通篇 2～5 个可疑词合并为**一次**批量调用（或已知秒数用 `--at 02:40 --pad 1.0 --crop bottom --json`）：
+     ```bash
+     python scripts/video_scene_frames.py <out_dir_或_src> --find "词1,词2,词3" --crop bottom --json
+     ```
 
-4. **多条 B 站视频必须串行处理**：
-   B 站 CDN 对同一 IP 的并发 Range seek 敏感，并发容易触发限流或变慢。需要看多条视频时，逐条串行调用。
+4. **串行约束**：多条 B 站视频必须逐条串行调用，避免同 IP 并发 Range seek 触发限流。
 
 ## 3. 输出结构
 
