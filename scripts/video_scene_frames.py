@@ -588,39 +588,77 @@ def pick_points(
 
     picked = list(guard)
     if len(picked) < n_budget:
-        use_local = (local_window_sec is not None and float(local_window_sec) > 0) or (end >= 1200.0)
+        if local_window_sec is not None:
+            use_local = float(local_window_sec) > 0
+            win = float(local_window_sec)
+        else:
+            use_local = end >= 180.0
+            win = min(600.0, max(60.0, end / 4.0))
+
         if use_local:
-            win = float(local_window_sec or 600.0)
-            scored_cands = []
+            global_p75 = float(np.percentile(work_scores, 75.0))
+            noise_floor = min(8.0, max(2.0, global_p75 * 0.5))
+            win_queues = []
             w_cur = float(times[0]) if len(times) else 0.0
             t_end = float(times[-1]) if len(times) else end
             w_cur = min(0.0, w_cur) if w_cur <= 0 else w_cur
             while w_cur <= t_end + 1e-6:
                 w_nxt = w_cur + win
-                w_mask = (times >= w_cur) & (times < w_nxt)
+                is_last = w_nxt >= t_end - 1e-6
+                w_mask = (times >= w_cur) & (times <= t_end + 1e-6 if is_last else times < w_nxt)
                 if w_mask.any():
                     w_idxs = np.where(w_mask)[0]
                     w_sc = work_scores[w_idxs]
                     w_thr = float(np.percentile(w_sc, pct))
-                    w_med = max(float(np.median(w_sc)), 1.0)
-                    for li in w_idxs:
-                        val = float(work_scores[li])
-                        if val >= w_thr:
-                            scored_cands.append((val / w_med, val, int(li)))
+                    w_med = max(float(np.median(w_sc)), 2.0)
+                    floor_thr = max(w_thr, noise_floor)
+                    q = [
+                        (float(work_scores[li]) / w_med, float(work_scores[li]), int(li))
+                        for li in w_idxs
+                        if float(work_scores[li]) >= floor_thr
+                    ]
+                    if q:
+                        q.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                        win_queues.append(q)
+                if is_last:
+                    break
                 w_cur = w_nxt
-            scored_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
-            cand_indices = [x[2] for x in scored_cands]
+
+            pointers = [0] * len(win_queues)
+            while len(picked) < n_budget:
+                active = [
+                    (win_queues[wi][pointers[wi]][0], win_queues[wi][pointers[wi]][1], wi)
+                    for wi in range(len(win_queues))
+                    if pointers[wi] < len(win_queues[wi])
+                ]
+                if not active:
+                    break
+                active.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                progressed = False
+                for _, _, wi in active:
+                    if len(picked) >= n_budget:
+                        break
+                    q = win_queues[wi]
+                    while pointers[wi] < len(q):
+                        idx = q[pointers[wi]][2]
+                        pointers[wi] += 1
+                        t = _pick_at(idx)
+                        if all(abs(t - p) >= eff_gap for p in picked):
+                            picked.append(t)
+                            progressed = True
+                            break
+                if not progressed:
+                    break
         else:
             thr = float(np.percentile(work_scores, pct))
             cand = np.where(work_scores >= thr)[0]
             cand_indices = [int(idx) for idx in cand[np.argsort(-work_scores[cand])]]
-
-        for idx in cand_indices:
-            if len(picked) >= n_budget:
-                break
-            t = _pick_at(idx)
-            if all(abs(t - p) >= eff_gap for p in picked):
-                picked.append(t)
+            for idx in cand_indices:
+                if len(picked) >= n_budget:
+                    break
+                t = _pick_at(idx)
+                if all(abs(t - p) >= eff_gap for p in picked):
+                    picked.append(t)
 
     merged = sorted(set(picked))
     if len(merged) > n_budget:

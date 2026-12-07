@@ -2246,6 +2246,51 @@ class TestLongVideoOptimization(VideoDigestTestBase):
         self.assertEqual(len(resumed), 1)
         self.assertEqual(pre_f.read_bytes(), pre_bytes)
 
+    def test_26_mid_length_montage_plus_lecture_round_robin(self):
+        # 26a. 10-min mixed video: 0-120s energetic montage + 120-600s calm lecture with paired same-bucket slide flips
+        times = np.arange(0.5, 600.0, 1.0, dtype=np.float32)
+        scores = np.full(len(times), 3.0, dtype=np.float32)
+        for idx, t in enumerate(times):
+            if t < 120.0:
+                scores[idx] = 200.0 if (idx % 8 == 0) else 50.0
+
+        # Pairs sit inside the same 30s guard bucket (>=10s from adjacent bucket starts) so guard keeps at most 1 of each pair
+        lecture_targets = [186.0, 198.0, 336.0, 348.0, 486.0, 498.0]
+        for lt in lecture_targets:
+            scores[np.argmin(np.abs(times - lt))] = 42.0
+
+        pts_local = vsf.pick_points(
+            scores, times, pct=90.0, max_frames=40, min_gap=8.0, duration=600.0, snap_stable=False
+        )
+        pts_global = vsf.pick_points(
+            scores, times, pct=90.0, max_frames=40, min_gap=8.0, duration=600.0, snap_stable=False, local_window_sec=0
+        )
+
+        hits_local = sum(1 for lt in lecture_targets if any(abs(p - lt) <= 2.0 for p in pts_local))
+        hits_global = sum(1 for lt in lecture_targets if any(abs(p - lt) <= 2.0 for p in pts_global))
+        montage_cnt_local = sum(1 for p in pts_local if p < 120.0)
+        self.assertGreaterEqual(hits_local, 5, f"expected >=5 lecture hits, got {hits_local}: {pts_local}")
+        self.assertGreater(hits_local, hits_global, f"local={hits_local} should beat global={hits_global}")
+        self.assertLess(montage_cnt_local / max(1, len(pts_local)), 0.45)
+
+        # 26b. Pure static/black window [150, 300) must not steal peak budget via tiny compression noise
+        scores_static = np.full(len(times), 6.0, dtype=np.float32)
+        for idx, t in enumerate(times):
+            if 150.0 <= t < 300.0:
+                scores_static[idx] = 0.2 + 0.6 * ((idx % 5) / 4.0)
+            elif idx % 20 == 0:
+                scores_static[idx] = 55.0
+
+        pts_static = vsf.pick_points(
+            scores_static, times, pct=90.0, max_frames=40, min_gap=8.0, duration=600.0, snap_stable=False
+        )
+        pts_guard_only = vsf.pick_points(
+            scores_static, times, pct=90.0, max_frames=20, cover_ratio=1.0, min_gap=8.0, duration=600.0, snap_stable=False
+        )
+        static_cnt = sum(1 for p in pts_static if 150.0 <= p < 300.0)
+        static_guard_cnt = sum(1 for p in pts_guard_only if 150.0 <= p < 300.0)
+        self.assertEqual(static_cnt, static_guard_cnt, f"static window stole peaks: total={static_cnt}, guard={static_guard_cnt}")
+
 
 if __name__ == "__main__":
     unittest.main()
