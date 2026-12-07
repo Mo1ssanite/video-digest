@@ -424,9 +424,9 @@ def _probe_stream_url(url: str, label: str, timeout: int = 10):
         return None
 
 
-SINGLE_HIGH_MAX_BYTES = 12 * 1024 * 1024
-CLOSE_SIZE_MAX_BYTES = 20 * 1024 * 1024
-CLOSE_SIZE_RATIO = 1.4
+SINGLE_HIGH_MAX_BYTES = bc.SINGLE_HIGH_MAX_BYTES
+CLOSE_SIZE_MAX_BYTES = bc.CLOSE_SIZE_MAX_BYTES
+CLOSE_SIZE_RATIO = bc.CLOSE_SIZE_RATIO
 
 
 def probe_douyin_streams(parsed: dict, timeout: int = 6) -> dict:
@@ -530,14 +530,7 @@ def probe_douyin_streams(parsed: dict, timeout: int = 6) -> dict:
         (sz_low and sz_high and sz_low == sz_high)
         or (low.get("final_url") and high.get("final_url") and low["final_url"] == high["final_url"])
     )
-    prefer_single_high = bool(
-        same_stream
-        or (sz_high and 0 < sz_high <= SINGLE_HIGH_MAX_BYTES)
-        or (
-            sz_high and sz_low and 0 < sz_high <= CLOSE_SIZE_MAX_BYTES
-            and sz_high <= sz_low * CLOSE_SIZE_RATIO
-        )
-    )
+    prefer_single_high = bc.should_prefer_single_high(sz_low, sz_high, same_stream=same_stream)
 
     return {
         "aweme_id": parsed.get("aweme_id") or "",

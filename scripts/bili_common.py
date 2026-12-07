@@ -586,6 +586,45 @@ def playurl_dash(bvid, cid, cookie="", qn=1080):
     return (d.get("data") or {}).get("dash")
 
 
+SINGLE_HIGH_MAX_BYTES = 12 * 1024 * 1024
+CLOSE_SIZE_MAX_BYTES = 20 * 1024 * 1024
+CLOSE_SIZE_RATIO = 1.4
+
+
+def estimate_dash_bytes(stream_dict: dict, duration: float):
+    """Estimate DASH video stream byte size from bandwidth * duration / 8, or None if unavailable."""
+    if not isinstance(stream_dict, dict):
+        return None
+    try:
+        bw = float(stream_dict.get("bandwidth") or 0)
+        dur = float(duration or 0)
+    except (TypeError, ValueError):
+        return None
+    if bw <= 0 or dur <= 0:
+        return None
+    return int(bw * dur / 8.0)
+
+
+def should_prefer_single_high(size_low, size_high, same_stream: bool = False) -> bool:
+    """Return True when directly downloading the high stream once beats low-res probe + Range seeks."""
+    if same_stream:
+        return True
+    try:
+        sz_h = int(size_high) if size_high is not None else 0
+    except (TypeError, ValueError):
+        sz_h = 0
+    try:
+        sz_l = int(size_low) if size_low is not None else 0
+    except (TypeError, ValueError):
+        sz_l = 0
+
+    if sz_h > 0 and sz_h <= SINGLE_HIGH_MAX_BYTES:
+        return True
+    if sz_h > 0 and sz_l > 0 and sz_h <= CLOSE_SIZE_MAX_BYTES and sz_h <= sz_l * CLOSE_SIZE_RATIO:
+        return True
+    return False
+
+
 def pick_streams(dash, cap_qn=QN_1080):
     """Pick lowest-res probe stream and highest-res capture stream up to cap_qn."""
     if not dash:

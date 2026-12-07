@@ -151,6 +151,20 @@ def bili_prepare(src, view=None):
         raise bc.BiliError("DASH 流缺少可用地址")
 
     api_dur = float(page_info.get("duration") or view.get("duration") or 0)
+    real_dur = stream_duration(high_urls[0], bc.ff_headers(_cookie()), api_dur)
+    dur_for_est = real_dur or api_dur
+    est_low = bc.estimate_dash_bytes(low, dur_for_est)
+    est_high = bc.estimate_dash_bytes(high, dur_for_est)
+    same_stream = bool(
+        low_urls[0] == high_urls[0]
+        or (
+            low.get("id") and low.get("id") == high.get("id")
+            and low.get("width") == high.get("width")
+            and low.get("height") == high.get("height")
+        )
+    )
+    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream)
+
     return {
         "bvid": bvid,
         "page": page_info["page"],
@@ -160,7 +174,7 @@ def bili_prepare(src, view=None):
         "title": view.get("title"),
         "duration": api_dur,
         "duration_api": api_dur,
-        "duration_stream": stream_duration(high_urls[0], bc.ff_headers(_cookie()), api_dur),
+        "duration_stream": real_dur,
         "width": int(high.get("width") or 0),
         "height": int(high.get("height") or 0),
         "fps": 0.0,
@@ -171,6 +185,10 @@ def bili_prepare(src, view=None):
         "high_urls": high_urls,
         "high_q": "%sx%s" % (high.get("width"), high.get("height")),
         "codec": high.get("codecs"),
+        "same_stream": same_stream,
+        "prefer_single_high": prefer_single_high,
+        "est_low_bytes": est_low,
+        "est_high_bytes": est_high,
     }
 
 
@@ -1189,7 +1207,7 @@ def process(
                     "hard_sub_detection": prev_det, "media_kind": "video", "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_"))
-            if dy.get("prefer_single_high"):
+            if dy.get("prefer_single_high") and not dry:
                 log(f"      探路+取帧合并直拉（{dy['high_q']}，免逐帧 seek）...")
                 t0 = time.time()
                 probe_file = douyin_download_probe(dy.get("high_urls") or dy["high_url"], tmpdir / "probe.mp4")
@@ -1239,11 +1257,18 @@ def process(
                     "hard_sub_detection": prev_det, "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
-            log(f"      下探路流（{bili['low_q']} 整段）...")
-            t0 = time.time()
-            probe_file = bili_download_probe(bili.get("low_urls") or bili["low_url"], tmpdir / "probe.m4s")
-            size_mb = probe_file.stat().st_size / 1024 / 1024
-            log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+            if bili.get("prefer_single_high") and not dry:
+                log(f"      探路+取帧合并直拉（{bili['high_q']}，免逐帧 seek）...")
+                t0 = time.time()
+                probe_file = bili_download_probe(bili.get("high_urls") or bili["high_url"], tmpdir / "probe.m4s")
+                size_mb = probe_file.stat().st_size / 1024 / 1024
+                log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+            else:
+                log(f"      下探路流（{bili['low_q']} 整段）...")
+                t0 = time.time()
+                probe_file = bili_download_probe(bili.get("low_urls") or bili["low_url"], tmpdir / "probe.m4s")
+                size_mb = probe_file.stat().st_size / 1024 / 1024
+                log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
 
         elif is_url(src):
             bc.require_ffmpeg(need_ffprobe=True)
@@ -1349,15 +1374,20 @@ def process(
 
         outdir = outroot / name
         if bili:
-            log(f"[4/4] 按需取帧（对着 {bili['high_q']} 流逐个 seek，不下载整段）...")
-            t0 = time.time()
-            frames = grab_frames(
-                points, outdir / "frames",
-                stream_url=bili["high_url"],
-                backup_urls=bili.get("high_urls"),
-                headers=bc.ff_headers(_cookie()),
-                gap=gap,
-            )
+            if bili.get("prefer_single_high") or bili.get("same_stream"):
+                log(f"[4/4] 直接从本地已拉取的高清流截帧（{bili['high_q']}，零额外流量）...")
+                t0 = time.time()
+                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
+            else:
+                log(f"[4/4] 按需取帧（对着 {bili['high_q']} 流逐个 seek，不下载整段）...")
+                t0 = time.time()
+                frames = grab_frames(
+                    points, outdir / "frames",
+                    stream_url=bili["high_url"],
+                    backup_urls=bili.get("high_urls"),
+                    headers=bc.ff_headers(_cookie()),
+                    gap=gap,
+                )
             log(f"      用时 {time.time() - t0:.1f}s")
         elif dy:
             if dy.get("same_stream") or dy.get("prefer_single_high"):
@@ -1424,7 +1454,8 @@ def process(
             "probe": meta,
             "bili": {
                 k: bili[k]
-                for k in ("bvid", "page", "part", "total_pages", "cid", "title", "low_q", "high_q", "codec")
+                for k in ("bvid", "page", "part", "total_pages", "cid", "title", "low_q", "high_q", "codec", "prefer_single_high")
+                if k in bili
             } if bili else None,
             "douyin": {
                 k: dy[k]

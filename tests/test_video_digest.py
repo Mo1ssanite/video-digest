@@ -1869,6 +1869,97 @@ class TestDouyinSupport(VideoDigestTestBase):
         self.assertEqual(m_yt_no.call_count, 0)
         self.assertIn("私密", json.loads(perm_buf.getvalue().strip())["error"])
 
+    def test_22_bili_small_video_single_high_fast_path(self):
+        # 22a. Shared DASH estimator & threshold helpers
+        self.assertEqual(bc.estimate_dash_bytes({"bandwidth": 2_000_000}, 12.0), 3_000_000)
+        self.assertIsNone(bc.estimate_dash_bytes({"bandwidth": 0}, 12.0))
+        self.assertIsNone(bc.estimate_dash_bytes({}, 12.0))
+
+        self.assertTrue(bc.should_prefer_single_high(500_000, 5_000_000))
+        self.assertTrue(bc.should_prefer_single_high(13_000_000, 16_000_000))
+        self.assertTrue(bc.should_prefer_single_high(50_000_000, 50_000_000, same_stream=True))
+        self.assertFalse(bc.should_prefer_single_high(10_000_000, 80_000_000))
+        self.assertFalse(bc.should_prefer_single_high(None, None))
+
+        # 22b. Bilibili end-to-end fast path vs --dry vs long video
+        def _fake_scores(path, fps=3.0):
+            return (
+                np.array([1.0, 20.0, 2.0, 18.0, 1.0, 15.0], dtype=np.float32),
+                np.array([1.0, 3.0, 5.0, 7.0, 9.0, 11.0], dtype=np.float32),
+                np.array([0.3, 0.3, 0.3, 0.3, 0.3, 0.3], dtype=np.float32),
+            )
+
+        fake_probe_mp4 = Path(self.tmp) / "probe_fast.mp4"
+        fake_probe_mp4.write_bytes(b"\x00" * 20480)
+
+        prep_small = {
+            "bvid": "BV1fast00001", "page": 1, "part": "", "total_pages": 1, "cid": 11,
+            "title": "B站短片直拉测试", "duration": 12.0, "duration_api": 12.0, "duration_stream": 12.0,
+            "width": 1080, "height": 1920, "fps": 0.0,
+            "low_url": "https://low1.example/a.m4s", "low_urls": ["https://low1.example/a.m4s"], "low_q": "360x640",
+            "high_url": "https://hi1.example/a.m4s", "high_urls": ["https://hi1.example/a.m4s"], "high_q": "1080x1920",
+            "codec": "avc1", "same_stream": False, "prefer_single_high": True,
+        }
+
+        dl_calls = []
+        grab_calls = []
+
+        def fake_dl(urls, dst):
+            dl_calls.append(list(urls))
+            return fake_probe_mp4
+
+        def fake_grab(points, frames_dir, stream_url=None, backup_urls=None, headers="", src_path=None, gap=0.5):
+            grab_calls.append({"stream_url": stream_url, "src_path": str(src_path) if src_path else None})
+            Path(frames_dir).mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in points[:4]:
+                fp = Path(frames_dir) / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (180, 320), (30, 50, 90)).save(fp)
+                out.append((t, str(fp)))
+            return out
+
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.bili_prepare", return_value=prep_small), \
+             mock.patch("video_scene_frames.bili_download_probe", side_effect=fake_dl), \
+             mock.patch("video_scene_frames.scan_scores", side_effect=_fake_scores), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab), \
+             mock.patch("video_scene_frames.dedupe_frames", side_effect=lambda fs, **kw: (fs, [])), \
+             mock.patch("video_scene_frames.build_contact_sheets", return_value=([], {})):
+            res_fast = vsf.process(
+                "https://www.bilibili.com/video/BV1fast00001",
+                self.out_dir,
+                max_frames=None,
+                default_max_frames=40,
+                subtitle_strip="off",
+            )
+            self.assertEqual(dl_calls[-1], prep_small["high_urls"])
+            self.assertIsNone(grab_calls[-1]["stream_url"])
+            self.assertEqual(grab_calls[-1]["src_path"], str(fake_probe_mp4))
+            self.assertTrue(res_fast["bili"]["prefer_single_high"])
+
+            # --dry must still download only low_urls even when prefer_single_high=True
+            vsf.process(
+                "https://www.bilibili.com/video/BV1fast00001",
+                self.out_dir,
+                dry=True,
+                force=True,
+                subtitle_strip="off",
+            )
+            self.assertEqual(dl_calls[-1], prep_small["low_urls"])
+
+            # Long video (prefer_single_high=False) keeps dual-stream low probe + remote Range seek
+            prep_long = dict(prep_small, duration=300.0, duration_stream=300.0, prefer_single_high=False)
+            with mock.patch("video_scene_frames.bili_prepare", return_value=prep_long):
+                vsf.process(
+                    "https://www.bilibili.com/video/BV1fast00001",
+                    self.out_dir,
+                    force=True,
+                    subtitle_strip="off",
+                )
+            self.assertEqual(dl_calls[-1], prep_long["low_urls"])
+            self.assertEqual(grab_calls[-1]["stream_url"], prep_long["high_url"])
+            self.assertIsNone(grab_calls[-1]["src_path"])
+
 
 if __name__ == "__main__":
     unittest.main()
