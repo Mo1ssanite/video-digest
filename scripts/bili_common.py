@@ -12,6 +12,7 @@ from datetime import datetime
 import hashlib
 import html
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -776,9 +777,66 @@ def parse_vtt_srt(text: str):
 _PUNCT_ALL = "。！？!?；;…，,、：:."
 
 
+def format_ts_label(sec: float, include_decimal: bool = False, force_hours: bool = False) -> str:
+    """Format timestamp as MM:SS(.d) or H:MM:SS(.d) when >= 3600s or force_hours is set."""
+    val = max(0.0, float(sec or 0.0))
+    if force_hours or val >= 3600.0:
+        h = int(val // 3600)
+        rem = val - h * 3600
+        m = int(rem // 60)
+        s = rem - m * 60
+        if include_decimal:
+            return "%d:%02d:%04.1f" % (h, m, s)
+        return "%d:%02d:%02d" % (h, m, int(s))
+    m = int(val // 60)
+    s = val - m * 60
+    if include_decimal:
+        return "%02d:%04.1f" % (m, s)
+    return "%02d:%02d" % (m, int(s))
+
+
 def _mmss(sec):
-    sec = int(sec or 0)
-    return "%02d:%02d" % (sec // 60, sec % 60)
+    return format_ts_label(sec, include_decimal=False, force_hours=False)
+
+
+_VISUAL_CUE_ZH_RE = re.compile(
+    r"看(?:一下)?这|看屏幕|如图|表格|图表|曲线|对比图|柱状图|折线图|代码|公式|架构图|流程图|示意图|演示一下|屏幕上|画面里|这里可以看到|大家看"
+)
+_VISUAL_CUE_EN_RE = re.compile(
+    r"\b(?:look at|as shown|chart|table|diagram|formula|slide|demo|code)\b",
+    re.I,
+)
+
+
+def extract_visual_cue_times(segments, min_gap_sec: float = 3.0) -> list:
+    """Extract representative timestamps from subtitle cues referencing visuals across all durations."""
+    if not segments:
+        return []
+    raw_pts = []
+    for seg in segments:
+        if isinstance(seg, dict):
+            f = float(seg.get("from") if seg.get("from") is not None else seg.get("start") or 0.0)
+            to = float(seg.get("to") if seg.get("to") is not None else seg.get("end") or f)
+            txt = str(seg.get("content") if seg.get("content") is not None else seg.get("text") or "").strip()
+        elif isinstance(seg, (list, tuple)) and len(seg) >= 3:
+            f = float(seg[0] or 0.0)
+            to = float(seg[1] if seg[1] is not None else f)
+            txt = str(seg[2] or "").strip()
+        else:
+            continue
+        if not txt:
+            continue
+        if _VISUAL_CUE_ZH_RE.search(txt) or _VISUAL_CUE_EN_RE.search(txt):
+            t_cue = round(max(0.0, f + min(1.5, max(0.0, (to - f) * 0.3))), 2)
+            raw_pts.append(t_cue)
+
+    raw_pts.sort()
+    out = []
+    gap = max(0.5, float(min_gap_sec or 0.0))
+    for t in raw_pts:
+        if not out or (t - out[-1]) >= gap:
+            out.append(t)
+    return out
 
 
 def _needs_space(prev_tail: str, cur_head: str) -> bool:
@@ -787,13 +845,14 @@ def _needs_space(prev_tail: str, cur_head: str) -> bool:
     return prev_tail.isascii() and prev_tail.isalnum() and cur_head.isascii() and cur_head.isalnum()
 
 
-def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.0):
-    """Format timed subtitle segments into readable timestamped paragraphs without ML models."""
+def format_transcript_blocks(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.0) -> list:
+    """Format timed subtitle segments into structured blocks with start/end timestamps."""
     if not segs:
-        return ""
+        return []
     blocks = []
     buf = []
     buf_start = segs[0][0]
+    buf_end = segs[0][1]
     sent_chars = 0
     para_chars_acc = 0
     prev_end = segs[0][1]
@@ -808,7 +867,11 @@ def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.
         nonlocal buf, para_chars_acc
         text = "".join(buf).strip()
         if text:
-            blocks.append("[%s] %s" % (_mmss(buf_start), text))
+            blocks.append({
+                "start": round(float(buf_start), 2),
+                "end": round(float(buf_end), 2),
+                "text": "[%s] %s" % (_mmss(buf_start), text),
+            })
         buf, para_chars_acc = [], 0
 
     for i, (f, t, c) in enumerate(segs):
@@ -820,6 +883,7 @@ def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.
         if buf and _needs_space(buf[-1][-1:], c[:1]):
             buf.append(" ")
         buf.append(c)
+        buf_end = t
         sent_chars += len(c)
         para_chars_acc += len(c)
         if sent_chars >= stop_at:
@@ -829,7 +893,138 @@ def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.
         prev_end = t
     close_sentence("。")
     flush_para()
-    return "\n\n".join(blocks)
+    return blocks
+
+
+def format_transcript(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.0):
+    """Format timed subtitle segments into readable timestamped paragraphs without ML models."""
+    blocks = format_transcript_blocks(
+        segs, comma_at=comma_at, stop_at=stop_at, para_chars=para_chars, para_gap=para_gap
+    )
+    return "\n\n".join(b["text"] for b in blocks)
+
+
+def should_render_long_nav(duration: float, transcript_chars: int) -> bool:
+    """Return True when video duration >= 20 min or transcript >= 8000 chars."""
+    return float(duration or 0.0) >= 1200.0 or int(transcript_chars or 0) >= 8000
+
+
+def build_long_video_sections(
+    duration: float,
+    transcript_blocks: list,
+    chapters: list = None,
+    frames: list = None,
+    sheet_pages: list = None,
+) -> list:
+    """Build deterministic time sections linking transcript block ranges, frame counts, and contact sheets."""
+    dur = float(duration or 0.0)
+    if dur <= 0 and transcript_blocks:
+        dur = float(transcript_blocks[-1].get("end") or transcript_blocks[-1].get("start") or 0.0)
+    if dur <= 0:
+        return []
+
+    raw_spans = []
+    valid_chs = []
+    for ch in (chapters or []):
+        if isinstance(ch, dict):
+            try:
+                st = max(0.0, float(ch.get("from") or 0.0))
+            except (TypeError, ValueError):
+                continue
+            if st < dur:
+                valid_chs.append((st, str(ch.get("title") or "").strip() or "章节"))
+    # Deduplicate and sort by start time
+    dedup_chs = []
+    for st, ttl in sorted(valid_chs, key=lambda x: x[0]):
+        if not dedup_chs or st - dedup_chs[-1][0] >= 1.0:
+            dedup_chs.append((st, ttl))
+
+    if len(dedup_chs) >= 2:
+        if dedup_chs[0][0] >= 15.0:
+            raw_spans.append((0.0, dedup_chs[0][0], "开场导入"))
+        for idx, (st, ttl) in enumerate(dedup_chs):
+            en = dedup_chs[idx + 1][0] if idx + 1 < len(dedup_chs) else dur
+            if en <= st:
+                continue
+            if (en - st) > 900.0:
+                n_sub = int(math.ceil((en - st) / 600.0))
+                step = (en - st) / float(n_sub)
+                for si in range(n_sub):
+                    s0 = st + si * step
+                    e0 = min(en, st + (si + 1) * step) if si < n_sub - 1 else en
+                    raw_spans.append((s0, e0, f"{ttl} ({si + 1}/{n_sub})"))
+            else:
+                raw_spans.append((st, en, ttl))
+    else:
+        win = 600.0 if dur <= 5400.0 else 900.0
+        cur = 0.0
+        while cur < dur - 1e-6:
+            nxt = min(dur, cur + win)
+            # Avoid tiny trailing slice < 90s by merging with previous
+            if dur - nxt > 0 and dur - nxt < 90.0:
+                nxt = dur
+            raw_spans.append((cur, nxt, ""))
+            if nxt >= dur - 1e-6:
+                break
+            cur = nxt
+
+    norm_frames = normalize_frames(frames or [], representative_only=True)
+    pages = list(sheet_pages or [])
+    blocks = list(transcript_blocks or [])
+    sections = []
+    n_secs = len(raw_spans)
+
+    for idx, (s0, e0, preset_label) in enumerate(raw_spans):
+        is_last = idx == n_secs - 1
+        in_sec_block_idxs = []
+        chars = 0
+        first_snippet = ""
+        for bi, blk in enumerate(blocks):
+            bt = float(blk.get("start") or 0.0)
+            in_bin = (s0 <= bt <= e0) if is_last else (s0 <= bt < e0)
+            if in_bin:
+                in_sec_block_idxs.append(bi)
+                clean_txt = re.sub(r"^\[[^\]]+\]\s*", "", str(blk.get("text") or "")).strip()
+                chars += len(clean_txt)
+                if not first_snippet and clean_txt:
+                    first_snippet = clean_txt[:24] + ("…" if len(clean_txt) > 24 else "")
+
+        frame_cnt = 0
+        for fr in norm_frames:
+            ft = float(fr.get("t") or 0.0)
+            if (s0 <= ft <= e0) if is_last else (s0 <= ft < e0):
+                frame_cnt += 1
+
+        matched_sheets = []
+        for pg in pages:
+            try:
+                p_st = float(pg.get("start") or 0.0)
+                p_en = float(pg.get("end") or p_st)
+            except (TypeError, ValueError):
+                continue
+            if p_en >= s0 and p_st <= e0:
+                pname = str(pg.get("name") or os.path.basename(str(pg.get("file") or ""))).strip()
+                if pname and pname not in matched_sheets:
+                    matched_sheets.append(pname)
+
+        label = preset_label or first_snippet or f"第 {idx + 1} 段"
+        sparse = bool((chars >= 1200 and frame_cnt <= 2) or ((e0 - s0) >= 480.0 and frame_cnt <= 1))
+        sections.append({
+            "index": idx + 1,
+            "start": round(s0, 2),
+            "end": round(e0, 2),
+            "label": label,
+            "chars": chars,
+            "frame_count": frame_cnt,
+            "sheets": matched_sheets,
+            "block_start_idx": in_sec_block_idxs[0] if in_sec_block_idxs else None,
+            "block_end_idx": in_sec_block_idxs[-1] if in_sec_block_idxs else None,
+            "line_start": None,
+            "line_end": None,
+            "sparse": sparse,
+        })
+
+    return sections
 
 
 def atomic_write(path, text, encoding="utf-8"):

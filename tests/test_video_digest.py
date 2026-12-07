@@ -1882,7 +1882,7 @@ class TestDouyinSupport(VideoDigestTestBase):
         self.assertFalse(bc.should_prefer_single_high(None, None))
 
         # 22b. Bilibili end-to-end fast path vs --dry vs long video
-        def _fake_scores(path, fps=3.0):
+        def _fake_scores(path, fps=3.0, **kw):
             return (
                 np.array([1.0, 20.0, 2.0, 18.0, 1.0, 15.0], dtype=np.float32),
                 np.array([1.0, 3.0, 5.0, 7.0, 9.0, 11.0], dtype=np.float32),
@@ -1904,11 +1904,11 @@ class TestDouyinSupport(VideoDigestTestBase):
         dl_calls = []
         grab_calls = []
 
-        def fake_dl(urls, dst):
+        def fake_dl(urls, dst, **kw):
             dl_calls.append(list(urls))
             return fake_probe_mp4
 
-        def fake_grab(points, frames_dir, stream_url=None, backup_urls=None, headers="", src_path=None, gap=0.5):
+        def fake_grab(points, frames_dir, stream_url=None, backup_urls=None, headers="", src_path=None, gap=0.5, **kw):
             grab_calls.append({"stream_url": stream_url, "src_path": str(src_path) if src_path else None})
             Path(frames_dir).mkdir(parents=True, exist_ok=True)
             out = []
@@ -1959,6 +1959,292 @@ class TestDouyinSupport(VideoDigestTestBase):
             self.assertEqual(dl_calls[-1], prep_long["low_urls"])
             self.assertEqual(grab_calls[-1]["stream_url"], prep_long["high_url"])
             self.assertIsNone(grab_calls[-1]["src_path"])
+
+
+class TestLongVideoOptimization(VideoDigestTestBase):
+    def test_23_long_video_adaptive_curves_cue_boost_and_range_parser(self):
+        # 23a. Adaptive max_frames, sample_fps, probe_timeout & H:MM:SS formatter
+        self.assertEqual(vsf.effective_max_frames(6.6, None, 40), 8)
+        self.assertEqual(vsf.effective_max_frames(300.0, None, 40), 40)
+        self.assertEqual(vsf.effective_max_frames(2000.0, None, 40), 54)
+        self.assertEqual(vsf.effective_max_frames(3600.0, None, 40), 72)
+        self.assertEqual(vsf.effective_max_frames(7200.0, None, 40), 90)
+        self.assertEqual(vsf.effective_max_frames(7200.0, max_frames=30, default_max=40), 30)
+
+        self.assertEqual(vsf.effective_sample_fps(600.0, None), 3.0)
+        self.assertEqual(vsf.effective_sample_fps(2400.0, None), 1.5)
+        self.assertEqual(vsf.effective_sample_fps(5400.0, None), 1.0)
+        self.assertEqual(vsf.effective_sample_fps(5400.0, 2.5), 2.5)
+
+        self.assertEqual(vsf.effective_probe_timeout(300.0), 180)
+        self.assertGreater(vsf.effective_probe_timeout(5400.0), 600)
+        self.assertEqual(vsf.effective_probe_timeout(36000.0), 900)
+
+        self.assertEqual(bc.format_ts_label(65.4), "01:05")
+        self.assertEqual(bc.format_ts_label(3665.4), "1:01:05")
+        self.assertEqual(bc.format_ts_label(3665.4, include_decimal=True), "1:01:05.4")
+
+        # 23b. Visual cue extraction (all lengths) & soft boost never promotes 0-diff frames
+        segs = [
+            (2.0, 5.0, "我们先举个例子聊聊背景"),
+            (10.0, 14.0, "大家看屏幕上这张架构图里的参数"),
+            (11.0, 13.0, "如图所示这里对比明显"),
+            (25.0, 28.0, "Check the benchmark chart on this slide"),
+        ]
+        cues = bc.extract_visual_cue_times(segs, min_gap_sec=3.0)
+        self.assertEqual(len(cues), 2)
+        self.assertTrue(10.0 <= cues[0] <= 12.0)
+        self.assertTrue(25.0 <= cues[1] <= 27.0)
+
+        base_scores = np.array([0.0, 20.0, 50.0, 0.0], dtype=np.float32)
+        times_s = np.array([2.0, 11.0, 20.0, 26.0], dtype=np.float32)
+        boosted = vsf.apply_visual_cue_boost(base_scores, times_s, cues, boost=1.5, window=1.5)
+        self.assertEqual(float(boosted[0]), 0.0)
+        self.assertAlmostEqual(float(boosted[1]), 30.0, places=3)
+        self.assertEqual(float(boosted[2]), 50.0)
+        self.assertEqual(float(boosted[3]), 0.0)
+
+        # 23c. Local-normalized peak selection on long video prevents energetic intro from starving late PPT slides
+        times_long = np.arange(1.0, 2401.0, 2.0, dtype=np.float32)
+        scores_long = np.full(len(times_long), 3.0, dtype=np.float32)
+        # First 10 min (0-600s): noisy high-action cuts with scores ~180..220
+        for idx, t in enumerate(times_long):
+            if t < 550.0 and idx % 5 == 0:
+                scores_long[idx] = 200.0
+        # Late PPT slide flips at t=1400s and t=2100s with modest score 45.0 (below global P90)
+        scores_long[np.argmin(np.abs(times_long - 1400.0))] = 45.0
+        scores_long[np.argmin(np.abs(times_long - 2100.0))] = 45.0
+        pts_long = vsf.pick_points(
+            scores_long, times_long, pct=90.0, max_frames=54, min_gap=8.0, duration=2400.0, snap_stable=False
+        )
+        self.assertTrue(any(abs(p - 1400.0) <= 5.0 for p in pts_long), f"late flip 1400s starved: {pts_long}")
+        self.assertTrue(any(abs(p - 2100.0) <= 5.0 for p in pts_long), f"late flip 2100s starved: {pts_long}")
+
+        # 23d. parse_time_range valid & invalid inputs
+        self.assertEqual(vsf.parse_time_range("05:00-07:30", duration=1000.0), (300.0, 450.0))
+        self.assertEqual(vsf.parse_time_range("120~300", duration=1000.0), (120.0, 300.0))
+        self.assertEqual(vsf.parse_time_range("01:00:00-01:15:00", duration=5000.0), (3600.0, 4500.0))
+        self.assertEqual(vsf.parse_time_range("-10:00", duration=1000.0), (0.0, 600.0))
+        self.assertEqual(vsf.parse_time_range("15:00-", duration=1200.0), (900.0, 1200.0))
+        for bad_rng in ("", "35:00", "20:00-10:00", "10:00-10:00"):
+            with self.assertRaises(ValueError):
+                vsf.parse_time_range(bad_rng, duration=2000.0)
+
+    def test_24_long_video_sections_nav_exact_lines_and_streaming_strips(self):
+        # 24a. Build a 45-min long video with chapters (one >15m to verify sub-splitting) and long transcript
+        segs = []
+        t = 5.0
+        while t < 2680.0:
+            segs.append((t, t + 8.0, f"这是第{int(t)}秒的关键技术讲解内容与参数说明。"))
+            t += 22.0
+
+        frames_dir = self.out_dir / "long_test" / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        # Intentionally place 0 frames inside [700, 1600) to trigger sparse section warning
+        frame_times = [60.0, 320.0, 1750.0, 2200.0]
+        frames = []
+        for ft in frame_times:
+            fp = frames_dir / f"f{ft:08.2f}s.jpg"
+            Image.new("RGB", (160, 90), (20, 40, 70)).save(fp)
+            frames.append({"t": ft, "file": str(fp), "representative": True})
+
+        info = {
+            "kind": "bilibili",
+            "bvid": "BV1long00001",
+            "page": 1,
+            "part": "",
+            "total_pages": 1,
+            "title": "45分钟长教程测试",
+            "author": "测试UP",
+            "duration": 2700.0,
+            "sub_src": "AI字幕",
+            "lan": "zh",
+            "url": "https://www.bilibili.com/video/BV1long00001",
+            "desc": "长视频简介",
+            "chapters": [
+                {"from": 0.0, "title": "基础概念"},
+                {"from": 700.0, "title": "核心源码拆解"},  # span 2000s > 900s -> auto sub-split
+            ],
+            "transcript": "".join(s[2] for s in segs),
+            "segments": segs,
+            "contact_sheets": [str(self.out_dir / "long_test" / "sheets" / "sheet_01.jpg")],
+            "sheet_layout": {
+                "orientation": "landscape",
+                "cols": 2,
+                "rows": 2,
+                "pages": [{"name": "sheet_01.jpg", "start": 60.0, "end": 2200.0, "count": 4}],
+            },
+        }
+        md_text = vd.render_md(info, frames, frame_times)
+        self.assertIn("## 分段导航（长视频导读）", md_text)
+        self.assertIn("核心源码拆解 (1/", md_text)
+        self.assertIn("可 `--range` 下钻", md_text)
+        self.assertGreater(len(info["sections"]), 3)
+
+        # Verify every backfilled line_start..line_end slice points to the exact transcript lines in index.md
+        md_lines = md_text.splitlines()
+        for sec in info["sections"]:
+            l0, l1 = sec.get("line_start"), sec.get("line_end")
+            self.assertIsNotNone(l0)
+            self.assertIsNotNone(l1)
+            sliced = "\n".join(md_lines[l0 - 1:l1])
+            self.assertRegex(sliced, r"^\[\d{2}:\d{2}\]")
+
+        md_path = self.out_dir / "long_test" / "index.md"
+        md_path.write_text(md_text, encoding="utf-8")
+        self.assertEqual(bc.verify_archive(self.out_dir / "long_test", frames=[(f["t"], f["file"]) for f in frames], md_path=str(md_path)), [])
+
+        # Short video must NOT emit long-video navigation table
+        short_md = vd.render_md({
+            "kind": "bilibili", "bvid": "BV1short", "page": 1, "title": "短片",
+            "duration": 180.0, "sub_src": "CC字幕", "lan": "zh",
+            "url": "https://www.bilibili.com/video/BV1short",
+            "transcript": "短字幕内容。", "segments": [(1.0, 3.0, "短字幕内容。")],
+        }, [], [])
+        self.assertNotIn("## 分段导航（长视频导读）", short_md)
+
+        # 24b. Streaming build_subtitle_strip_sheets early-terminates without full buffer allocation
+        class FakeSubPopen:
+            def __init__(self, *a, **kw):
+                self._i = 0
+                self.stdout = self
+                self.terminated = False
+
+            def read(self, n):
+                if self._i >= 20 or n <= 0:
+                    return b""
+                ch_h = max(1, n // (640 * 3))
+                arr = np.full((ch_h, 640, 3), (self._i * 15) % 250, dtype=np.uint8)
+                self._i += 1
+                return arr.tobytes()[:n]
+
+            def close(self):
+                pass
+
+            def poll(self):
+                return 0 if self.terminated else None
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self):
+                return 0
+
+        fake_pop = FakeSubPopen()
+        with mock.patch("video_scene_frames.probe", return_value={"width": 640, "height": 360, "duration": 20.0}), \
+             mock.patch("subprocess.Popen", return_value=fake_pop):
+            st_sheets, st_meta = vsf.build_subtitle_strip_sheets(
+                Path(self.tmp) / "dummy.mp4",
+                20.0,
+                self.out_dir / "stream_strips",
+                segments=[(2.0, 4.0, "第一句字幕"), (5.0, 7.0, "第二句字幕")],
+            )
+        self.assertEqual(len(st_sheets), 1)
+        self.assertEqual(st_meta["strips"], 2)
+        self.assertLess(fake_pop._i, 12)
+
+    def test_25_drill_range_remote_scan_reuse_and_resume(self):
+        # 25a. Setup archived long video directory with existing sheet_01.jpg & 310s frame
+        arch = self.out_dir / "BV1rng00001_长视频样本"
+        (arch / "frames").mkdir(parents=True, exist_ok=True)
+        (arch / "sheets").mkdir(parents=True, exist_ok=True)
+        orig_sheet = arch / "sheets" / "sheet_01.jpg"
+        Image.new("RGB", (320, 180), (10, 10, 10)).save(orig_sheet)
+        orig_sheet_bytes = orig_sheet.read_bytes()
+
+        existing_f = arch / "frames" / "f00310.00s.jpg"
+        Image.new("RGB", (320, 180), (100, 140, 180)).save(existing_f)
+
+        meta_obj = {
+            "info": {
+                "kind": "bilibili",
+                "bvid": "BV1rng00001",
+                "title": "长视频样本",
+                "duration": 1800.0,
+                "url": "https://www.bilibili.com/video/BV1rng00001",
+                "segments": [
+                    (290.0, 295.0, "区间外内容"),
+                    (312.0, 318.0, "这里是5分12秒区间内的核心推导"),
+                    (345.0, 350.0, "继续讲解公式"),
+                ],
+            },
+            "frames": [{"t": 310.0, "file": str(existing_f), "representative": True}],
+            "contact_sheets": [str(orig_sheet)],
+        }
+        orig_meta_txt = json.dumps(meta_obj, ensure_ascii=False, indent=2)
+        (arch / "meta.json").write_text(orig_meta_txt, encoding="utf-8")
+
+        scan_calls = []
+
+        def fake_range_scan(src_u, fps=3.0, width=256, height=144, tiles=8, start_sec=None, end_sec=None, headers=None):
+            scan_calls.append({"url": src_u, "start": start_sec, "end": end_sec, "headers": headers})
+            ts = np.arange(float(start_sec), float(end_sec), 1.0, dtype=np.float32)
+            sc = np.full(len(ts), 4.0, dtype=np.float32)
+            sc[np.argmin(np.abs(ts - 310.5))] = 90.0
+            sc[np.argmin(np.abs(ts - 342.0))] = 95.0
+            return sc, ts, np.full(len(ts), 0.2, dtype=np.float32)
+
+        def fake_range_grab(points, frames_dir, stream_url=None, backup_urls=None, headers="", src_path=None, gap=0.5, reuse_existing=True):
+            out = []
+            for idx, pt in enumerate(points):
+                fp = Path(frames_dir) / f"f{pt:08.2f}s.jpg"
+                Image.new("RGB", (320, 180), (40 + idx * 30, 80, 120)).save(fp)
+                out.append((pt, str(fp)))
+            return out
+
+        fake_prep = {
+            "bvid": "BV1rng00001", "page": 1, "part": "", "total_pages": 1, "cid": 11,
+            "title": "长视频样本", "duration": 1800.0, "duration_api": 1800.0, "duration_stream": 1800.0,
+            "width": 1920, "height": 1080, "fps": 0.0,
+            "low_url": "https://low.example/360.m4s", "low_urls": ["https://low.example/360.m4s"], "low_q": "640x360",
+            "high_url": "https://hi.example/1080.m4s", "high_urls": ["https://hi.example/1080.m4s"], "high_q": "1920x1080",
+            "codec": "avc1", "same_stream": False, "prefer_single_high": False,
+        }
+
+        buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.bili_prepare", return_value=fake_prep), \
+             mock.patch("video_scene_frames.bili_download_probe", side_effect=AssertionError("should NOT download full probe")), \
+             mock.patch("video_scene_frames.scan_scores", side_effect=fake_range_scan), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_range_grab) as m_grab, \
+             mock.patch.object(sys, "argv", [
+                 "video_scene_frames.py", str(arch), "--range", "05:00-06:00", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vsf.main()
+
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue().strip())
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "range")
+        self.assertEqual(res["range"], [300.0, 360.0])
+        self.assertEqual(scan_calls[0]["start"], 300.0)
+        self.assertEqual(scan_calls[0]["end"], 360.0)
+        self.assertIn("Referer:", scan_calls[0]["headers"])
+        self.assertGreaterEqual(res["reused_count"], 1)
+        self.assertGreaterEqual(res["frame_count"], 4)
+        self.assertEqual(m_grab.call_count, 1)
+        self.assertTrue(res["contact_sheets"])
+        self.assertIn("range_05m00s_06m00s_", Path(res["contact_sheets"][0]).name)
+        self.assertTrue(Path(res["contact_sheets"][0]).is_file())
+        self.assertIn("核心推导", res["transcript_excerpt"])
+        self.assertNotIn("区间外内容", res["transcript_excerpt"])
+        # Original meta.json & sheet_01.jpg must remain untouched
+        self.assertEqual((arch / "meta.json").read_text(encoding="utf-8"), orig_meta_txt)
+        self.assertEqual(orig_sheet.read_bytes(), orig_sheet_bytes)
+
+        # 25b. grab_frames reuse_existing=True skips ffmpeg for pre-existing frame files
+        resume_dir = Path(self.tmp) / "resume_frames"
+        resume_dir.mkdir(parents=True, exist_ok=True)
+        pre_f = resume_dir / "f00010.00s.jpg"
+        Image.new("RGB", (160, 90), (200, 100, 50)).save(pre_f)
+        pre_bytes = pre_f.read_bytes()
+
+        with mock.patch("video_scene_frames.run", side_effect=AssertionError("should skip ffmpeg for existing frame")):
+            resumed = vsf.grab_frames([10.0], resume_dir, stream_url="https://hi.example/1.m4s", reuse_existing=True)
+        self.assertEqual(len(resumed), 1)
+        self.assertEqual(pre_f.read_bytes(), pre_bytes)
 
 
 if __name__ == "__main__":

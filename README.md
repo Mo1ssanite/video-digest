@@ -30,7 +30,7 @@
 | :--- | :--- | :--- |
 | **省流直达** | B 站与抖音通用双策略：长片 `360p/540p` 探路 + `1080p` 按需 `Range` 截单帧（官方 CDN 优先、PCDN 降权）；小体积/近体积短片（高清流 ≤ `12 MB` 或与低清接近）直接合并直拉本地截帧 | 长片不拖无用高清整片，短片免去多次远程 seek、速度更快 |
 | **低本机开销** | 优先读取平台字幕与画面硬字幕，默认不跑本地 Whisper / OCR；仅依赖 `ffmpeg` 与 3 个轻量 Python 包 | 不占显存、不拉满 CPU，普通轻薄本无感运行（无字幕时再可选 `--whisper`） |
-| **省 Token 读图** | 8×8 分块变化检测 + 稳态帧对齐避糊帧 + 6 帧滑窗去重 + 横竖屏自适应联系表；60s 内短片自动封顶 8～18 帧 | 几张联系表看清全片节奏，短片不抽废帧，兼顾准确度与视觉 Token |
+| **省 Token 读图与渐进精读** | 8×8 分块检测 + 视觉指向词软加权 + 分段局部归一化防长片后半段漏帧 + 6 帧去重；60s 内封顶 8～18 帧，20m+ 阶梯 54～90 帧并附 `index.md` 精确行号导读表，支持 `--range` 远程局部下钻 | 兼顾首遍覆盖率与极少 Token，超长视频不“中间遗忘”，重点段落可零整片重下二次加密 |
 | **AI 字幕画字互校** | 无 OCR 自动探测底部硬字幕，零额外流量拼出 `≤3` 张条带图（无硬字幕自动跳过）；可疑词用 `--find --crop bottom` 批量复用或放大核对 | 专门解决 AI 字幕专有名词、英文、数字同音误识，又不多耗看图成本 |
 | **口令直塞、跨端通用** | 直接粘贴 B 站 / 抖音 App 整段分享口令；抖音免登录支持视频与免 `ffmpeg` 图文；B 站扫码一次自动补指纹并 24h 续期 | 纯 `SKILL.md` + CLI，不绑桌面客户端、无需录屏权限，兼容主流 Agent |
 
@@ -204,9 +204,10 @@ python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 python scripts/video_digest.py "复制打开抖音，看看【示例作品】 https://v.douyin.com/Example123/" --json
 python scripts/video_digest.py "./demo.mp4" --json
 
-# 2. 纯画面抽帧、AI 字幕按词反查与局部放大
+# 2. 纯画面抽帧、AI 字幕反查与长视频局部区间下钻
 python scripts/video_scene_frames.py "./dance_or_ui.mp4" --json
 python scripts/video_scene_frames.py "./video-digest-out/BV1xx_标题" --find "可疑词1,可疑词2" --crop bottom --json
+python scripts/video_scene_frames.py "./video-digest-out/BV1xx_长视频" --range "35:00-55:00" --json
 python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7mD" --at "02:40,165.5" --pad 1.5 --crop bottom --json
 ```
 
@@ -215,8 +216,10 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | 参数 | 适用脚本 | 说明 |
 | :--- | :--- | :--- |
 | `-o <dir>` / `VIDEO_DIGEST_OUT` | 两者 | 指定输出根目录（默认为当前目录下的 `./video-digest-out`） |
-| `--max-frames` | 两者 | 最大关键帧预算（默认按片长自适应：60s 内封顶 8～18 帧；长片分别默认 40 / 60 帧） |
+| `--max-frames` | 两者 | 最大关键帧预算（默认按片长自适应：60s 内 8～18 帧、1–20m 为 40/60 帧、20m+ 阶梯 54/72/90 帧） |
+| `--fps` | `video_scene_frames.py` | 探路采样帧率（默认自适应：`≤20m` 3.0fps、`20–60m` 1.5fps、`>60m` 1.0fps） |
 | `--min-gap` | `video_scene_frames.py` | 最小抽帧间隔秒数（默认按片长自适应：短片 1.5～3s，长片 8s） |
+| `--range "35:00-55:00"` | `video_scene_frames.py` | 对指定时间区间远程 HTTP Range 局部高密度下钻，复用已有帧并输出独立 `sheets/range_*.jpg` |
 | `--no-snap` | 两者 | 关闭稳态帧对齐，直接取变化峰值时刻 |
 | `--force` | 两者 | 已有输出目录时强制重跑 |
 | `--json` | 两者 | 日志走 `stderr`，`stdout` 仅输出干净的结构化 JSON |

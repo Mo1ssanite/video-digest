@@ -308,7 +308,7 @@ def effective_min_gap(duration: float, min_gap=None, max_frames: int = 60) -> fl
 
 
 def effective_max_frames(duration: float, max_frames=None, default_max: int = 60) -> int:
-    """Compute effective frame budget, capping short videos (<60s) unless explicitly specified."""
+    """Compute adaptive frame budget across short (<60s), standard (1-20m), and long (>=20m) videos."""
     if max_frames is not None:
         return max(2, int(max_frames))
     dur = max(0.0, float(duration or 0.0))
@@ -319,7 +319,31 @@ def effective_max_frames(duration: float, max_frames=None, default_max: int = 60
         return min(dmax, 12)
     if dur <= 60.0:
         return min(dmax, 18)
-    return dmax
+    if dur <= 1200.0:
+        return dmax
+    if dur <= 2700.0:
+        return max(dmax, 54)
+    if dur <= 5400.0:
+        return max(dmax, 72)
+    return max(dmax, 90)
+
+
+def effective_sample_fps(duration: float, sample_fps=None) -> float:
+    """Choose probe sampling fps: 3.0 for <=20m, 1.5 for 20-60m, 1.0 for >60m unless overridden."""
+    if sample_fps is not None:
+        return max(0.2, float(sample_fps))
+    dur = max(0.0, float(duration or 0.0))
+    if dur <= 1200.0:
+        return 3.0
+    if dur <= 3600.0:
+        return 1.5
+    return 1.0
+
+
+def effective_probe_timeout(duration: float, base_timeout: int = 180) -> int:
+    """Scale probe download timeout smoothly for multi-hour videos, capped at 900s."""
+    dur = max(0.0, float(duration or 0.0))
+    return min(900, max(int(base_timeout or 180), int(dur * 0.15) + 120))
 
 
 # ---------- Non-Bilibili URL Support (optional yt-dlp) ----------
@@ -392,10 +416,29 @@ def fetch_url(url, workdir, quality="low", timeout=600):
 
 # ---------- Step 1: Probe Scan ----------
 
-def scan_scores(path, fps=3.0, width=256, height=144, tiles=8):
-    """Downscale to width x height grayscale at sample fps and compute 8x8 block-max diffs."""
-    cmd = [
-        "ffmpeg", "-v", "error", "-i", str(path),
+def scan_scores(
+    path,
+    fps=3.0,
+    width=256,
+    height=144,
+    tiles=8,
+    start_sec=None,
+    end_sec=None,
+    headers=None,
+):
+    """Downscale to width x height grayscale (local file or remote HTTP Range) and compute 8x8 block-max diffs."""
+    cmd = ["ffmpeg", "-v", "error"]
+    if headers:
+        cmd += ["-headers", headers]
+    base = max(0.0, float(start_sec or 0.0)) if start_sec is not None else 0.0
+    if start_sec is not None and base > 0.0:
+        cmd += ["-ss", f"{base:.3f}"]
+    if end_sec is not None:
+        span = float(end_sec) - base
+        if span > 0.0:
+            cmd += ["-t", f"{span:.3f}"]
+    cmd += [
+        "-i", str(path),
         "-vf", f"fps={fps},scale={width}:{height},format=gray",
         "-f", "rawvideo", "-",
     ]
@@ -417,17 +460,37 @@ def scan_scores(path, fps=3.0, width=256, height=144, tiles=8):
                 per_block = blk.mean(axis=(1, 3))
                 scores.append(float(per_block.max()))
                 areas.append(float((per_block > 6.0).mean()))
-                times.append(i / fps)
+                times.append(base + (i / fps))
             prev = cur
             i += 1
     finally:
-        p.stdout.close()
+        if p.stdout:
+            p.stdout.close()
         p.wait()
     return (
         np.array(scores, dtype=np.float32),
         np.array(times, dtype=np.float32),
         np.array(areas, dtype=np.float32),
     )
+
+
+def apply_visual_cue_boost(scores, times, cue_times, boost: float = 1.45, window: float = 1.5):
+    """Moderately boost change scores near subtitle visual cues without promoting static zero-diff frames."""
+    arr = np.array(scores, dtype=np.float32, copy=True)
+    if len(arr) == 0 or not cue_times or len(times) != len(arr):
+        return arr
+    t_arr = np.asarray(times, dtype=np.float32)
+    mask = np.zeros(len(arr), dtype=bool)
+    win = max(0.2, float(window or 1.5))
+    for ct in cue_times:
+        try:
+            cv = float(ct)
+        except (TypeError, ValueError):
+            continue
+        mask |= (np.abs(t_arr - cv) <= win)
+    if mask.any():
+        arr[mask] *= float(boost)
+    return arr
 
 
 # ---------- Step 2: Point Selection & Stable-Frame Snapping ----------
@@ -468,23 +531,27 @@ def pick_points(
     sample_fps=3.0,
     snap_stable=True,
     must_include=None,
+    cue_times=None,
+    local_window_sec=None,
 ):
-    """Allocate frame budget: coverage guard (+ optional must_include chapter anchors) and scene-change peaks."""
+    """Allocate frame budget: coverage guard (+ anchors), visual cue boost, and local-normalized peaks."""
     if len(scores) == 0:
         return []
     end = float(duration) if duration else (float(times[-1]) if len(times) else 0.0)
     if end <= 0:
         return []
 
+    work_scores = apply_visual_cue_boost(scores, times, cue_times) if cue_times else np.asarray(scores, dtype=np.float32)
+
     n_budget = max(2, int(max_frames))
     n_cover = max(2, int(round(n_budget * max(0.2, min(cover_ratio, 1.0)))))
     cover_gap = end / n_cover
     eff_gap = max(0.5, min(min_gap, cover_gap * 0.5))
-    med = float(np.median(scores))
+    med = float(np.median(work_scores))
 
     def _pick_at(idx):
         if snap_stable:
-            return snap_to_stable(idx, scores, times, fps=sample_fps, median_score=med)
+            return snap_to_stable(idx, work_scores, times, fps=sample_fps, median_score=med)
         return float(times[idx])
 
     guard = []
@@ -494,7 +561,7 @@ def pick_points(
         mask = (times >= cursor) & (times < nxt)
         if mask.any():
             local = np.where(mask)[0]
-            best_idx = int(local[int(np.argmax(scores[local]))])
+            best_idx = int(local[int(np.argmax(work_scores[local]))])
             guard.append(_pick_at(best_idx))
         else:
             guard.append(cursor)
@@ -521,22 +588,48 @@ def pick_points(
 
     picked = list(guard)
     if len(picked) < n_budget:
-        thr = float(np.percentile(scores, pct))
-        cand = np.where(scores >= thr)[0]
-        for idx in cand[np.argsort(-scores[cand])]:
+        use_local = (local_window_sec is not None and float(local_window_sec) > 0) or (end >= 1200.0)
+        if use_local:
+            win = float(local_window_sec or 600.0)
+            scored_cands = []
+            w_cur = float(times[0]) if len(times) else 0.0
+            t_end = float(times[-1]) if len(times) else end
+            w_cur = min(0.0, w_cur) if w_cur <= 0 else w_cur
+            while w_cur <= t_end + 1e-6:
+                w_nxt = w_cur + win
+                w_mask = (times >= w_cur) & (times < w_nxt)
+                if w_mask.any():
+                    w_idxs = np.where(w_mask)[0]
+                    w_sc = work_scores[w_idxs]
+                    w_thr = float(np.percentile(w_sc, pct))
+                    w_med = max(float(np.median(w_sc)), 1.0)
+                    for li in w_idxs:
+                        val = float(work_scores[li])
+                        if val >= w_thr:
+                            scored_cands.append((val / w_med, val, int(li)))
+                w_cur = w_nxt
+            scored_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            cand_indices = [x[2] for x in scored_cands]
+        else:
+            thr = float(np.percentile(work_scores, pct))
+            cand = np.where(work_scores >= thr)[0]
+            cand_indices = [int(idx) for idx in cand[np.argsort(-work_scores[cand])]]
+
+        for idx in cand_indices:
             if len(picked) >= n_budget:
                 break
-            t = _pick_at(int(idx))
+            t = _pick_at(idx)
             if all(abs(t - p) >= eff_gap for p in picked):
                 picked.append(t)
 
     merged = sorted(set(picked))
     if len(merged) > n_budget:
-        span = max(float(times[-1]), 1e-6)
+        t0_ref = float(times[0]) if len(times) else 0.0
+        span = max(float(times[-1]) - t0_ref, 1e-6)
 
         def score_of(t):
-            i = min(int(t * len(scores) / span), len(scores) - 1)
-            return float(scores[i])
+            i = min(max(0, int((t - t0_ref) * len(work_scores) / span)), len(work_scores) - 1)
+            return float(work_scores[i])
 
         keep = set(guard)
         for t in sorted((x for x in merged if x not in keep), key=score_of, reverse=True):
@@ -561,8 +654,9 @@ def grab_frames(
     retries=3,
     timeout=45,
     backup_urls=None,
+    reuse_existing=True,
 ):
-    """Extract one full-res JPEG per timestamp; remote streams support backupUrl failover & timeout."""
+    """Extract one full-res JPEG per timestamp; supports resume/reuse on disk & backupUrl failover."""
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     cand_urls = []
@@ -574,7 +668,7 @@ def grab_frames(
     last_err = ""
     for i, t in enumerate(points):
         dst = outdir / f"{prefix}{t:08.2f}s.jpg"
-        if dst.exists() and dst.stat().st_size > 0:
+        if reuse_existing and dst.exists() and dst.stat().st_size > 0:
             got.append((t, str(dst)))
             continue
         ok = False
@@ -690,10 +784,10 @@ def _detect_portrait(frames) -> bool:
     return False
 
 
-def build_contact_sheets(frames, outdir, label_mode="time"):
+def build_contact_sheets(frames, outdir, label_mode="time", prefix="sheet"):
     """
     Build contact sheets with automatic portrait/landscape cell layout and aspect-preserving padding.
-    Returns (sheets, sheet_meta).
+    Returns (sheets, sheet_meta) including per-page timestamp span metadata.
     """
     try:
         from PIL import Image, ImageDraw, ImageFont, ImageOps
@@ -704,6 +798,7 @@ def build_contact_sheets(frames, outdir, label_mode="time"):
 
     n = len(frames)
     is_portrait = _detect_portrait(frames)
+    use_hours = max(float(t or 0.0) for t, _ in frames) >= 3600.0
 
     if is_portrait:
         grid = {
@@ -730,6 +825,7 @@ def build_contact_sheets(frames, outdir, label_mode="time"):
     outdir.mkdir(parents=True, exist_ok=True)
     per = cols * rows
     sheets = []
+    pages_meta = []
     bg = (18, 18, 20)
     pad_x, pad_y, margin = 10, 6, 6
     for gi in range(0, len(frames), per):
@@ -753,6 +849,8 @@ def build_contact_sheets(frames, outdir, label_mode="time"):
             sheet.paste(tile, (x, y))
             if label_mode == "index":
                 label = "#%02d" % (gi + idx + 1)
+            elif use_hours:
+                label = bc.format_ts_label(t, include_decimal=False, force_hours=True)
             else:
                 label = "%02d:%04.1f" % (int(t) // 60, t - (int(t) // 60) * 60)
             l_bb, t_bb, r_bb, b_bb = draw.textbbox((0, 0), label, font=font)
@@ -764,16 +862,24 @@ def build_contact_sheets(frames, outdir, label_mode="time"):
             draw.rectangle([bx0, by0, bx1, by1], fill=(0, 0, 0))
             draw.text((bx0 + pad_x - l_bb, by0 + pad_y - t_bb), label, font=font, fill=(255, 255, 255))
             tile.close()
-        out = outdir / ("sheet_%02d.jpg" % (len(sheets) + 1))
+        out = outdir / ("%s_%02d.jpg" % (prefix, len(sheets) + 1))
         sheet.save(out, quality=88)
         sheet.close()
         sheets.append(str(out))
+        pages_meta.append({
+            "file": str(out),
+            "name": out.name,
+            "count": len(group),
+            "start": round(float(group[0][0]), 2),
+            "end": round(float(group[-1][0]), 2),
+        })
 
     sheet_meta = {
         "orientation": "portrait" if is_portrait else "landscape",
         "cols": cols,
         "rows": rows,
         "cell": list(cell),
+        "pages": pages_meta,
     }
     return sheets, sheet_meta
 
@@ -1029,32 +1135,52 @@ def build_subtitle_strip_sheets(
     if frame_bytes <= 0:
         return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
 
+    target_idxs = [max(0, int(round(ts * sample_fps))) for ts in targets]
+    needed_idxs = set(target_idxs)
+    max_needed_idx = max(needed_idxs)
     cmd = [
         "ffmpeg", "-v", "error", "-i", str(video_path),
         "-vf", f"fps={sample_fps:.2f},scale={nw}:{nh},crop={cw}:{ch}:0:{cy}",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
     ]
-    decoded = []
+    kept_frames = {}
+    last_arr = None
+    frame_idx = 0
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     try:
         while True:
             buf = p.stdout.read(frame_bytes)
             if len(buf) < frame_bytes:
                 break
-            decoded.append(np.frombuffer(buf, dtype=np.uint8).reshape((ch, cw, 3)).copy())
+            arr_cur = np.frombuffer(buf, dtype=np.uint8).reshape((ch, cw, 3))
+            if frame_idx in needed_idxs:
+                kept_frames[frame_idx] = arr_cur.copy()
+            last_arr = arr_cur.copy()
+            frame_idx += 1
+            if frame_idx > max_needed_idx:
+                break
     finally:
         if p.stdout:
-            p.stdout.close()
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+        if p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
         p.wait()
 
-    if not decoded:
+    if not kept_frames and last_arr is None:
         return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
 
     strip_items = []
     prev_arr = None
-    for ts in targets:
-        idx = min(len(decoded) - 1, max(0, int(round(ts * sample_fps))))
-        arr = decoded[idx]
+    for ts, idx in zip(targets, target_idxs):
+        arr = kept_frames.get(idx, last_arr)
+        if arr is None:
+            continue
         if not segments and prev_arr is not None:
             if float(np.abs(arr.astype(np.float32) - prev_arr.astype(np.float32)).mean()) < 2.5:
                 continue
@@ -1085,7 +1211,7 @@ def process(
     default_max_frames=60,
     min_gap=None,
     pct=90.0,
-    sample_fps=3.0,
+    sample_fps=None,
     dry=False,
     gap=0.5,
     force=False,
@@ -1207,16 +1333,17 @@ def process(
                     "hard_sub_detection": prev_det, "media_kind": "video", "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_"))
+            dy_timeout = effective_probe_timeout(real_dur)
             if dy.get("prefer_single_high") and not dry:
                 log(f"      探路+取帧合并直拉（{dy['high_q']}，免逐帧 seek）...")
                 t0 = time.time()
-                probe_file = douyin_download_probe(dy.get("high_urls") or dy["high_url"], tmpdir / "probe.mp4")
+                probe_file = douyin_download_probe(dy.get("high_urls") or dy["high_url"], tmpdir / "probe.mp4", timeout=dy_timeout)
                 size_mb = probe_file.stat().st_size / 1024 / 1024
                 log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
             else:
                 log(f"      下探路流（{dy['low_q']} 整段）...")
                 t0 = time.time()
-                probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4")
+                probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4", timeout=dy_timeout)
                 size_mb = probe_file.stat().st_size / 1024 / 1024
                 log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
 
@@ -1257,16 +1384,17 @@ def process(
                     "hard_sub_detection": prev_det, "skipped": True,
                 }
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
+            bili_timeout = effective_probe_timeout(real_dur)
             if bili.get("prefer_single_high") and not dry:
                 log(f"      探路+取帧合并直拉（{bili['high_q']}，免逐帧 seek）...")
                 t0 = time.time()
-                probe_file = bili_download_probe(bili.get("high_urls") or bili["high_url"], tmpdir / "probe.m4s")
+                probe_file = bili_download_probe(bili.get("high_urls") or bili["high_url"], tmpdir / "probe.m4s", timeout=bili_timeout)
                 size_mb = probe_file.stat().st_size / 1024 / 1024
                 log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
             else:
                 log(f"      下探路流（{bili['low_q']} 整段）...")
                 t0 = time.time()
-                probe_file = bili_download_probe(bili.get("low_urls") or bili["low_url"], tmpdir / "probe.m4s")
+                probe_file = bili_download_probe(bili.get("low_urls") or bili["low_url"], tmpdir / "probe.m4s", timeout=bili_timeout)
                 size_mb = probe_file.stat().st_size / 1024 / 1024
                 log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
 
@@ -1321,9 +1449,10 @@ def process(
         else:
             log(f"[2/4] 元数据: {meta.get('width')}x{meta.get('height')} {meta.get('fps')}fps {meta['duration']}s")
 
-        log(f"[3/4] 分块变化扫描（{sample_fps}fps 采样）...")
+        eff_fps = effective_sample_fps(meta["duration"], sample_fps=sample_fps)
+        log(f"[3/4] 分块变化扫描（{eff_fps:.1f}fps 采样）...")
         t0 = time.time()
-        scores, times, areas = scan_scores(probe_file, fps=sample_fps)
+        scores, times, areas = scan_scores(probe_file, fps=eff_fps)
         if len(scores) == 0:
             raise RuntimeError("扫描没有拿到任何帧，视频可能损坏")
         log(f"      用时 {time.time() - t0:.1f}s，得分 中位 {np.median(scores):.2f} "
@@ -1335,14 +1464,17 @@ def process(
         dedupe_thr = 1.5
         eff_max = effective_max_frames(meta["duration"], max_frames=max_frames, default_max=default_max_frames)
         eff_gap = effective_min_gap(meta["duration"], min_gap=min_gap, max_frames=eff_max)
+        cue_times = bc.extract_visual_cue_times(subtitle_segments) if subtitle_segments else []
+        cue_note = f"，视觉指向加权 {len(cue_times)} 处" if cue_times else ""
         log(f"      类型：{kind}（整幅变化占比 {avg_area:.0%}）"
-            f" → 预算 {eff_max} 帧，覆盖比 {cover_ratio:.0%}，最小间隔 {eff_gap:.1f}s")
+            f" → 预算 {eff_max} 帧，覆盖比 {cover_ratio:.0%}，最小间隔 {eff_gap:.1f}s{cue_note}")
 
         points = pick_points(
             scores, times, pct=pct, max_frames=eff_max,
             min_gap=eff_gap, duration=meta["duration"],
-            cover_ratio=cover_ratio, sample_fps=sample_fps,
+            cover_ratio=cover_ratio, sample_fps=eff_fps,
             snap_stable=snap_stable, must_include=must_include,
+            cue_times=cue_times,
         )
         points = [round(float(t), 3) for t in points]
         log("      选出 %d 个时刻: %s%s" % (
@@ -1387,6 +1519,7 @@ def process(
                     backup_urls=bili.get("high_urls"),
                     headers=bc.ff_headers(_cookie()),
                     gap=gap,
+                    reuse_existing=not force,
                 )
             log(f"      用时 {time.time() - t0:.1f}s")
         elif dy:
@@ -1403,6 +1536,7 @@ def process(
                     backup_urls=dy.get("high_urls"),
                     headers=dc.ff_headers(),
                     gap=gap,
+                    reuse_existing=not force,
                 )
             log(f"      用时 {time.time() - t0:.1f}s")
         else:
@@ -1466,7 +1600,7 @@ def process(
             "params": {
                 "max_frames": eff_max, "min_gap": eff_gap,
                 "cover_ratio": cover_ratio, "dedupe_threshold": dedupe_thr,
-                "pct": pct, "sample_fps": sample_fps, "snap_stable": snap_stable,
+                "pct": pct, "sample_fps": eff_fps, "snap_stable": snap_stable,
             },
             "points": points,
             "contact_sheets": sheets,
@@ -2027,19 +2161,304 @@ def find_and_grab(
     }
 
 
+def _parse_single_ts(tok: str) -> float:
+    ts = parse_timestamps(str(tok or "").strip())
+    if len(ts) != 1:
+        raise ValueError(f"无法解析单个时间点: {tok}")
+    return float(ts[0])
+
+
+def parse_time_range(spec: str, duration: float = 0.0):
+    """Parse '--range' like '35:00-55:00', '01:10:00-01:25:00', '120~300', '35:00-', or '-10:00'."""
+    raw = str(spec or "").strip()
+    if not raw:
+        raise ValueError("未提供时间区间（示例：--range 35:00-55:00）")
+    m = re.match(r"^(.*?)\s*(?:-|~|\.\.|至|到)\s*(.*?)$", raw)
+    if not m:
+        raise ValueError(f"无法解析时间区间: {spec}（支持 35:00-55:00 / 120~300 / 01:10:00-01:25:00）")
+    left, right = m.group(1).strip(), m.group(2).strip()
+    if not left and not right:
+        raise ValueError(f"时间区间起止不能同时为空: {spec}")
+    dur = float(duration or 0.0)
+    start_s = 0.0 if not left else _parse_single_ts(left)
+    if not right:
+        if dur <= 0.0:
+            raise ValueError(f"未指定结束时间且无法获取视频时长: {spec}")
+        end_s = dur
+    else:
+        end_s = _parse_single_ts(right)
+    if start_s < 0.0 or end_s <= start_s:
+        raise ValueError(f"时间区间无效（起始须小于结束）: {spec}")
+    if dur > 0.2:
+        if start_s >= dur:
+            raise ValueError(f"区间起始 {start_s:.1f}s 超出视频时长 ({dur:.1f}s)")
+        end_s = min(end_s, dur)
+    if end_s - start_s < 1.0:
+        raise ValueError(f"时间区间跨度至少需 1 秒: {spec}")
+    return round(start_s, 3), round(end_s, 3)
+
+
+def _fmt_range_tag(sec: float) -> str:
+    val = int(round(max(0.0, float(sec))))
+    if val >= 3600:
+        return "%dh%02dm%02ds" % (val // 3600, (val % 3600) // 60, val % 60)
+    return "%02dm%02ds" % (val // 60, val % 60)
+
+
+def drill_range(
+    src,
+    outroot,
+    range_spec: str,
+    max_frames=None,
+    min_gap=None,
+    pct: float = 85.0,
+    sample_fps=None,
+    gap: float = 0.5,
+    snap_stable: bool = True,
+    crop_spec=None,
+    reuse_tol: float = 2.0,
+):
+    """Drill down into a specific [start, end] time window without re-downloading full video or overwriting meta.json."""
+    crop_parsed = parse_crop_spec(crop_spec) if crop_spec else None
+    bc.require_ffmpeg(need_ffprobe=True)
+    outroot = Path(outroot)
+
+    # Resolve source (archived directory or direct URL/BV/local path)
+    archive_dir = None
+    meta = {}
+    info_dict = {}
+    segments = []
+    existing = []
+    origin_src = ""
+    raw_src = str(src or "").strip()
+    p_cand = Path(raw_src).expanduser() if raw_src else None
+    if p_cand and ((p_cand.is_dir() and (p_cand / "meta.json").is_file()) or (
+        p_cand.is_file() and p_cand.name in ("meta.json", "index.md") and (p_cand.parent / "meta.json").is_file()
+    )):
+        archive_dir = _resolve_archive_dir(raw_src, outroot)
+    else:
+        try:
+            archive_dir = _resolve_archive_dir(raw_src, outroot)
+        except Exception:
+            archive_dir = None
+
+    if archive_dir is not None and (archive_dir / "meta.json").is_file():
+        meta = json.loads((archive_dir / "meta.json").read_text(encoding="utf-8"))
+        info_dict = meta.get("info") if isinstance(meta.get("info"), dict) else {}
+        segments = info_dict.get("segments") or meta.get("segments") or []
+        existing = _collect_existing_frames(archive_dir, meta)
+        origin_src = str(info_dict.get("url") or meta.get("source") or raw_src).strip()
+    else:
+        origin_src = bc.extract_source(raw_src)
+
+    tmpdir = None
+    bili = None
+    dy = None
+    local_path = None
+    low_headers = ""
+    low_urls = []
+    high_urls = []
+    high_headers = ""
+
+    try:
+        if is_bili(origin_src):
+            bili = bili_prepare(origin_src)
+            name = (archive_dir.name if archive_dir else None) or bc.out_name(
+                bili["bvid"], bili["title"], page=bili.get("page", 1)
+            )
+            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0.0)
+            low_urls = bili.get("low_urls") or [bili["low_url"]]
+            low_headers = bc.ff_headers(_cookie())
+            high_urls = bili.get("high_urls") or [bili["high_url"]]
+            high_headers = low_headers
+        elif dc.is_douyin(origin_src):
+            dy = douyin_prepare(origin_src)
+            if dy.get("media_kind") == "images":
+                raise RuntimeError("该抖音链接为图文作品，无需按时间区间下钻")
+            name = (archive_dir.name if archive_dir else None) or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
+            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0.0)
+            low_urls = dy.get("low_urls") or [dy["low_url"]]
+            low_headers = dc.ff_headers()
+            high_urls = dy.get("high_urls") or [dy["high_url"]]
+            high_headers = low_headers
+        elif is_url(origin_src):
+            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_rng_"))
+            url_meta = ytdlp_meta(origin_src)
+            name = (archive_dir.name if archive_dir else None) or url_folder_name(origin_src, url_meta)
+            local_path = fetch_url(origin_src, tmpdir, "high")
+            pm = probe(local_path) or {}
+            real_dur = float(pm.get("duration") or url_meta.get("duration") or 0.0)
+        else:
+            lp = Path(origin_src)
+            if not lp.exists():
+                raise RuntimeError(f"视频源不存在或无法回查原链: {origin_src}")
+            local_path = lp
+            name = (archive_dir.name if archive_dir else None) or bc.out_name("", lp.stem)
+            pm = probe(lp) or {}
+            real_dur = float(pm.get("duration") or 0.0)
+
+        outdir = archive_dir or (outroot / name)
+        if not existing and (outdir / "frames").is_dir():
+            existing = _collect_existing_frames(outdir, meta)
+
+        dur_for_range = real_dur or float(info_dict.get("duration") or (meta.get("probe") or {}).get("duration") or 0.0)
+        start_s, end_s = parse_time_range(range_spec, duration=dur_for_range)
+        span_s = end_s - start_s
+        eff_fps = float(sample_fps) if sample_fps is not None else (3.0 if span_s <= 1200.0 else 1.5)
+        eff_fps = max(0.2, eff_fps)
+
+        log(f"[--range] 区间 {bc.format_ts_label(start_s)}–{bc.format_ts_label(end_s)}（{span_s:.1f}s，{eff_fps:.1f}fps 局部扫描）...")
+        scores = np.array([], dtype=np.float32)
+        times = np.array([], dtype=np.float32)
+        areas = np.array([], dtype=np.float32)
+
+        if low_urls:
+            for cand_u in low_urls:
+                scores, times, areas = scan_scores(
+                    cand_u,
+                    fps=eff_fps,
+                    start_sec=start_s,
+                    end_sec=end_s,
+                    headers=low_headers,
+                )
+                if len(scores) > 0:
+                    break
+            if len(scores) == 0:
+                raise RuntimeError(f"远程区间扫描失败（{start_s:.1f}s-{end_s:.1f}s），请稍后重试")
+        else:
+            scores, times, areas = scan_scores(
+                local_path,
+                fps=eff_fps,
+                start_sec=start_s,
+                end_sec=end_s,
+            )
+            if len(scores) == 0:
+                raise RuntimeError(f"本地区间扫描未获取到帧（{start_s:.1f}s-{end_s:.1f}s）")
+
+        avg_area = float(areas.mean()) if len(areas) else 0.0
+        kind = "实拍/剪辑" if avg_area >= 0.25 else "讲解/录屏"
+        cover_ratio = 0.5 if kind == "实拍/剪辑" else 0.4
+        eff_max = effective_max_frames(span_s, max_frames=max_frames, default_max=24) if max_frames is None else max(2, int(max_frames))
+        if max_frames is None:
+            eff_max = min(24, max(6, eff_max))
+        eff_gap = effective_min_gap(span_s, min_gap=min_gap, max_frames=eff_max)
+
+        cue_times = [
+            ct for ct in (bc.extract_visual_cue_times(segments) if segments else [])
+            if start_s <= ct <= end_s
+        ]
+        # Shift window into [0, span_s] so pick_points coverage guard covers the interval rather than [0, start_s)
+        rel_times = np.maximum(0.0, times - float(start_s))
+        rel_cues = [max(0.0, ct - float(start_s)) for ct in cue_times]
+        rel_points = pick_points(
+            scores,
+            rel_times,
+            pct=pct,
+            max_frames=eff_max,
+            min_gap=eff_gap,
+            duration=span_s,
+            cover_ratio=cover_ratio,
+            sample_fps=eff_fps,
+            snap_stable=snap_stable,
+            cue_times=rel_cues,
+        )
+        points = [round(start_s + float(t), 3) for t in rel_points]
+        limit = (end_s - 0.15) if (dur_for_range <= 0 or end_s >= dur_for_range - 0.2) else end_s
+        points = sorted(set(round(min(max(t, start_s), limit), 2) for t in points if start_s - 0.5 <= t <= end_s + 0.5))
+        if not points:
+            points = [round((start_s + end_s) / 2.0, 2)]
+
+        # Reuse nearby frames from existing archive frames/, grab missing points only
+        selected_frames = []
+        missing_points = []
+        reused_files = set()
+        for pt in points:
+            best = min(existing, key=lambda item: abs(item[0] - pt)) if existing else None
+            if best is not None and abs(best[0] - pt) <= reuse_tol:
+                selected_frames.append((best[0], best[1]))
+                reused_files.add(best[1])
+            else:
+                missing_points.append(pt)
+
+        grabbed_files = []
+        if missing_points:
+            log(f"[--range] 复用 {len(reused_files)} 帧，补抽 {len(missing_points)} 个缺失时刻...")
+            if high_urls:
+                new_got = grab_frames(
+                    missing_points,
+                    outdir / "frames",
+                    stream_url=high_urls[0],
+                    backup_urls=high_urls[1:],
+                    headers=high_headers,
+                    gap=gap,
+                    reuse_existing=True,
+                )
+            else:
+                new_got = grab_frames(
+                    missing_points,
+                    outdir / "frames",
+                    src_path=local_path,
+                    reuse_existing=True,
+                )
+            grabbed_files = [fp for _, fp in new_got]
+            selected_frames.extend(new_got)
+        else:
+            log(f"[--range] 全部 {len(reused_files)} 帧已命中现有截图（0 流量复用）")
+
+        selected_frames = sorted({fp: (t, fp) for t, fp in selected_frames}.values(), key=lambda x: x[0])
+        rep_frames, _ = dedupe_frames(selected_frames, threshold=1.5, max_keep=eff_max)
+
+        range_tag = f"{_fmt_range_tag(start_s)}_{_fmt_range_tag(end_s)}"
+        sheets, sheet_meta = build_contact_sheets(rep_frames, outdir / "sheets", prefix=f"range_{range_tag}")
+
+        crops = []
+        if crop_parsed:
+            for _t, fp in rep_frames:
+                crops.append(crop_frame_file(fp, crop_parsed, outdir / "crops"))
+
+        sub_segs_win = []
+        for s in (segments or []):
+            sf, sto, stxt = _seg_fields(s)
+            if stxt and sto >= start_s and sf <= end_s:
+                sub_segs_win.append((sf, sto, stxt))
+        transcript_excerpt = bc.format_transcript(sub_segs_win) if sub_segs_win else ""
+
+        return {
+            "ok": True,
+            "mode": "range",
+            "name": outdir.name,
+            "out_dir": str(outdir),
+            "range": [start_s, end_s],
+            "range_label": f"{bc.format_ts_label(start_s)}-{bc.format_ts_label(end_s)}",
+            "points": [round(float(t), 2) for t, _ in rep_frames],
+            "reused_count": len(reused_files),
+            "grabbed_count": len(grabbed_files),
+            "frame_count": len(rep_frames),
+            "frames": [{"t": t, "file": fp} for t, fp in rep_frames],
+            "contact_sheets": sheets,
+            "sheet_layout": sheet_meta,
+            "crops": crops,
+            "transcript_excerpt": transcript_excerpt,
+        }
+    finally:
+        if tmpdir and tmpdir.exists():
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser(description="视频关键帧提取（分块变化检测 + 稳态选点 + 自动横竖屏联系表）")
-    ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find）")
+    ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find / --range）")
     ap.add_argument("-o", "--out", default=str(DEFAULT_OUT), help="输出根目录")
-    ap.add_argument("--max-frames", type=int, default=None, help="最大关键帧预算（默认按片长自适应：短片 8~18 帧、长片 60 帧）")
+    ap.add_argument("--max-frames", type=int, default=None, help="最大关键帧预算（默认按片长自适应：短片 8~18、1-20m 40~60、长片 54~90）")
     ap.add_argument("--min-gap", type=float, default=None, help="最小帧间隔秒数（默认按片长自适应：长片 8s、短片 1.5~3s）")
     ap.add_argument("--pct", type=float, default=90.0)
-    ap.add_argument("--fps", type=float, default=3.0, help="探路采样帧率")
+    ap.add_argument("--fps", type=float, default=None, help="探路采样帧率（默认自适应：<=20m 3.0fps、20-60m 1.5fps、>60m 1.0fps）")
     ap.add_argument("--gap", type=float, default=0.5, help="B站取帧间隔秒数")
     ap.add_argument("--at", default=None, help="按指定时间点补抽原图（逗号分隔，支持秒数或 mm:ss，如 02:40,165.5），跳过全片探路")
     ap.add_argument("--find", default=None, help="在已归档字幕 segments 中反查可疑词精确时间并优先复用或补抽原帧（逗号分隔）")
+    ap.add_argument("--range", dest="time_range", default=None, help="按时间区间局部高密度下钻（如 35:00-55:00），免重下整片并输出独立区间联系表")
     ap.add_argument("--pad", type=float, default=0.0, help="配合 --at 或 --find，在目标时刻前后扩展 ±N 秒包络帧")
-    ap.add_argument("--crop", default=None, help="配合 --at 或 --find 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
+    ap.add_argument("--crop", default=None, help="配合 --at / --find / --range 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
     ap.add_argument("--subtitle-strip", choices=["auto", "on", "off"], default="off", help="底部硬字幕条带拼图模式（auto/on/off）")
     ap.add_argument("--no-subtitle-strip", action="store_true", help="关闭底部硬字幕条带拼图")
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐（直接取变化峰值）")
@@ -2052,8 +2471,9 @@ def main():
     prev_log_mode = _LOG_TO_STDERR
     _LOG_TO_STDERR = bool(a.json)
     try:
-        if a.at is not None and a.find is not None:
-            raise RuntimeError("--at 与 --find 不能同时使用，请二选一")
+        modes_active = sum(1 for x in (a.at, a.find, a.time_range) if x is not None)
+        if modes_active > 1:
+            raise RuntimeError("--at、--find 与 --range 不能同时使用，请择一运行")
 
         src = bc.extract_source(a.source)
         if a.find is not None:
@@ -2064,6 +2484,28 @@ def main():
                 log(
                     f"[--find] 命中 {len(res['matches'])} 条 | 复用 {res['reused_count']} 帧 / 补抽 {res['grabbed_count']} 帧"
                     + (f" | 未命中: {','.join(res['unmatched_terms'])}" if res["unmatched_terms"] else "")
+                )
+            return 0
+
+        if a.time_range is not None:
+            res = drill_range(
+                src,
+                Path(a.out),
+                a.time_range,
+                max_frames=a.max_frames,
+                min_gap=a.min_gap,
+                pct=a.pct if a.pct != 90.0 else 85.0,
+                sample_fps=a.fps,
+                gap=a.gap,
+                snap_stable=not a.no_snap,
+                crop_spec=a.crop,
+            )
+            if a.json:
+                print(json.dumps(res, ensure_ascii=False))
+            else:
+                log(
+                    f"[--range] {res['range_label']} | {res['frame_count']} 帧"
+                    f"（复用 {res['reused_count']} / 补抽 {res['grabbed_count']}）→ {len(res['contact_sheets'])} 张局部联系表"
                 )
             return 0
 

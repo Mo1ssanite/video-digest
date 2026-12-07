@@ -273,6 +273,59 @@ def _sheet_header_desc(sheet_meta: dict, label_mode: str = "time") -> str:
     return "联系表（%s×%s %s，%s，先看这个定位再挑原图）：" % (cols, rows, orient, unit)
 
 
+def _render_nav_table(sections: list, header_lines_above: int, subtitle_preface_lines: int, blocks: list) -> list:
+    """Build long-video navigation markdown table and backfill exact 1-based line numbers."""
+    n_secs = len(sections)
+    # Fixed height of nav section: heading + blank + table header + sep + n_secs rows + blank + tip + blank
+    nav_line_count = 7 + n_secs
+    subtitle_start_line = header_lines_above + nav_line_count + subtitle_preface_lines + 1
+
+    # Compute exact 1-based line number range for each transcript block (blocks joined by '\n\n')
+    block_ranges = []
+    cur_line = subtitle_start_line
+    for idx, blk in enumerate(blocks):
+        txt = str(blk.get("text") or "")
+        span_lines = max(1, txt.count("\n") + 1)
+        b_start = cur_line
+        b_end = cur_line + span_lines - 1
+        block_ranges.append((b_start, b_end))
+        cur_line = b_end + (2 if idx < len(blocks) - 1 else 1)
+
+    nav_lines = [
+        "## 分段导航（长视频导读）",
+        "",
+        "| 时间段 | 章节 / 首句导引 | 字幕行号 | 字数 | 画面帧 / 联系表 |",
+        "| :--- | :--- | :--- | ---: | :--- |",
+    ]
+    for sec in sections:
+        ts_range = f"`{bc.format_ts_label(sec['start'])}–{bc.format_ts_label(sec['end'])}`"
+        label_clean = str(sec.get("label") or "").replace("|", "\\|")
+        bi0 = sec.get("block_start_idx")
+        bi1 = sec.get("block_end_idx")
+        if bi0 is not None and bi1 is not None and 0 <= bi0 <= bi1 < len(block_ranges):
+            l0 = block_ranges[bi0][0]
+            l1 = block_ranges[bi1][1]
+            sec["line_start"] = l0
+            sec["line_end"] = l1
+            line_cell = f"`L{l0}–L{l1}`"
+        else:
+            line_cell = "—"
+        sheets_str = "、".join(f"`{s}`" for s in (sec.get("sheets") or []))
+        frame_cell = f"{int(sec.get('frame_count') or 0)} 帧"
+        if sheets_str:
+            frame_cell += f"（{sheets_str}）"
+        if sec.get("sparse"):
+            frame_cell += " · 可 `--range` 下钻"
+        nav_lines.append(f"| {ts_range} | {label_clean} | {line_cell} | {int(sec.get('chars') or 0)} | {frame_cell} |")
+
+    nav_lines += [
+        "",
+        '> 提示：长视频建议按上表行号分段读字幕并对照对应联系表；若某段信息密集或标注“可 `--range` 下钻”，可执行 `python scripts/video_scene_frames.py "<档案目录>" --range <起始>-<结束> --json` 零整片重下局部加密抽帧。',
+        "",
+    ]
+    return nav_lines
+
+
 def render_md(info, frames, points):
     norm_frames = bc.normalize_frames(frames, representative_only=True)
     dur = int(info.get("duration") or 0)
@@ -318,7 +371,7 @@ def render_md(info, frames, points):
         lines += ["## 视频章节", ""]
         for ch in chapters:
             t_ch = float(ch.get("from") or 0)
-            ts_str = "%02d:%02d" % (int(t_ch) // 60, int(t_ch) % 60)
+            ts_str = bc.format_ts_label(t_ch)
             jump = bc.bili_jump(info.get("url", ""), t_ch, page=page)
             link = "[%s](%s)" % (ts_str, jump) if jump else "`%s`" % ts_str
             lines.append("- %s %s" % (link, ch.get("title") or "章节"))
@@ -331,11 +384,11 @@ def render_md(info, frames, points):
             lines.append("")
         for sec in (official_summary.get("outline") or []):
             t_sec = float(sec.get("timestamp") or 0)
-            ts_sec = "%02d:%02d" % (int(t_sec) // 60, int(t_sec) % 60)
+            ts_sec = bc.format_ts_label(t_sec)
             lines.append("- **%s** (`%s`)" % (sec.get("title") or "要点", ts_sec))
             for pt in (sec.get("points") or []):
                 t_pt = float(pt.get("timestamp") or 0)
-                ts_pt = "%02d:%02d" % (int(t_pt) // 60, int(t_pt) % 60)
+                ts_pt = bc.format_ts_label(t_pt)
                 lines.append("  - `%s` %s" % (ts_pt, pt.get("content") or ""))
         if official_summary.get("outline"):
             lines.append("")
@@ -350,18 +403,42 @@ def render_md(info, frames, points):
             lines.append("- %s**%s**（👍 %d）：%s" % (tag, author, likes, cm.get("text") or ""))
         lines.append("")
 
-    lines += [
-        "## 字幕全文（%d 字）" % len(info.get("transcript") or ""),
+    segs = info.get("segments") or []
+    blocks = bc.format_transcript_blocks(segs)
+    transcript_str = info.get("transcript") or ""
+    sub_header = [
+        "## 字幕全文（%d 字）" % len(transcript_str),
         "",
     ]
-    if info.get("sub_src") == "AI字幕" and (info.get("transcript") or "").strip():
-        lines += [
+    if info.get("sub_src") == "AI字幕" and transcript_str.strip():
+        sub_header += [
             '> 提示：本段为平台 AI 自动转写字幕，专有名词、英文、数字与公式易误识；发现可疑词可用 `python scripts/video_scene_frames.py "<档案目录>" --find "<词1,词2>" --crop bottom --json` 定点取高清帧与底部字幕放大图核对。',
             "",
         ]
+
+    header_lines_above = sum(s.count("\n") + 1 for s in lines)
+    is_long = (not is_images) and bc.should_render_long_nav(
+        info.get("duration") or 0,
+        len(transcript_str),
+    )
+    sections = []
+    if is_long:
+        sheet_meta = info.get("sheet_layout") or {}
+        sections = bc.build_long_video_sections(
+            info.get("duration") or 0,
+            blocks,
+            chapters=chapters,
+            frames=norm_frames,
+            sheet_pages=sheet_meta.get("pages") or [],
+        )
+        if sections:
+            lines += _render_nav_table(sections, header_lines_above, len(sub_header), blocks)
+    info["sections"] = sections
+
+    lines += sub_header
     lines += [
-        (bc.format_transcript(info.get("segments") or [])
-         or info.get("transcript") or "（无可用字幕）"),
+        ("\n\n".join(b["text"] for b in blocks)
+         or transcript_str or "（无可用字幕）"),
         "",
     ]
 
@@ -597,7 +674,7 @@ def main():
                     default_max_frames=40,
                     min_gap=None,
                     pct=90.0,
-                    sample_fps=3.0,
+                    sample_fps=None,
                     dry=False,
                     gap=0.5,
                     force=a.force,
@@ -676,6 +753,8 @@ def main():
                 "video_kind": info.get("video_kind"),
                 "media_kind": info.get("media_kind") or "video",
                 "duration": info.get("duration"),
+                "is_long_video": bool(info.get("sections")),
+                "sections_count": len(info.get("sections") or []),
                 "chapters_count": len(info.get("chapters") or []),
                 "comments_count": len(info.get("comments") or []),
                 "has_official_summary": bool(info.get("official_summary")),
@@ -734,6 +813,8 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "video_kind": info.get("video_kind"),
         "media_kind": info.get("media_kind") or "video",
         "duration": info.get("duration"),
+        "is_long_video": bool(info.get("sections")),
+        "sections_count": len(info.get("sections") or []),
         "chapters_count": len(info.get("chapters") or []),
         "comments_count": len(info.get("comments") or []),
         "has_official_summary": bool(info.get("official_summary")),
