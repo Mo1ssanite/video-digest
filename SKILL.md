@@ -1,11 +1,10 @@
 ---
 name: video-digest
-description: |
-  让 AI Agent 真正「看懂」视频：提取元数据 + 平台字幕 + 关键画面帧与自适应横竖屏联系表，输出结构化 Markdown 档案与 JSON 路径清单。
-  支持 B 站（含 ?p=N 分集，360p 探路 + 1080p 按需 Range 取帧）、抖音（免登录支持分享口令 / v.douyin.com / 视频双流 / 图文笔记免 ffmpeg）、本地视频、以及其他视频站点（需 yt-dlp）。
-  默认免转录、免登录即可运行公开视频：优先读平台字幕与画面内嵌硬字幕；扫码登录可解锁 B 站 AI 字幕与 1080p 流。
-  Triggers: 看这条视频, 看视频, 视频档案, 这条视频讲了什么, 视频总结, 抽帧, 画面帧,
-  视频截图, 关键帧, 联系表, 字幕提取, video digest, analyze video, watch video
+description: >-
+  让 AI Agent 静默「看懂」视频：提取元数据、简介、章节、置顶热评、平台字幕与关键画面帧联系表，输出结构化 Markdown 档案与 JSON 路径清单。
+  只要用户发来 B 站（含 b23.tv / ?p=N）、抖音（分享口令 / v.douyin.com / 视频或免 ffmpeg 图文）、本地视频或其他视频链接，且需要了解或引用视频内信息（即使未直说“看视频”，如照视频安装工具或整理要点），优先使用本技能静默提取，不要用浏览器打开播放页面。
+  默认免转录、免登录即可运行公开视频；扫码登录可解锁 B 站 AI 字幕与 1080p 流。
+  Triggers: 看这条视频, 看视频, 视频档案, 这条视频讲了什么, 视频总结, 抽帧, 画面帧, 视频截图, 关键帧, 联系表, 字幕提取, bilibili, douyin, video digest, analyze video, watch video
 ---
 
 # Video Digest
