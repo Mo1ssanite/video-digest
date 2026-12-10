@@ -11,9 +11,11 @@ Usage:
     python video_digest.py <src> --whisper            # Optional local transcription if no subtitles
 """
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import sys
@@ -56,6 +58,7 @@ def gather_bili(
     part = page_info.get("part") or ""
     actual_page = page_info.get("page") or 1
     total_pages = page_info.get("total_pages") or 1
+    pages = bc.extract_pages_list(view)
     owner = view.get("owner") or {}
     author = owner.get("name") or ""
     up_mid = owner.get("mid")
@@ -94,6 +97,7 @@ def gather_bili(
         "page": actual_page,
         "part": part,
         "total_pages": total_pages,
+        "pages": pages,
         "cid": cid,
         "title": title,
         "author": author,
@@ -365,6 +369,38 @@ def render_md(info, frames, points):
     if info.get("desc"):
         lines += ["## 简介", "", info["desc"][:1500], ""]
 
+    pages = info.get("pages") or []
+    cur_page = int(info.get("page") or 1)
+    if len(pages) > 1:
+        lines += [f"## 分 P 目录（共 {len(pages)} 集，当前 P{cur_page}）", ""]
+        if len(pages) > 30:
+            keep_idx = set(range(0, min(20, len(pages))))
+            for idx in range(max(0, cur_page - 3), min(len(pages), cur_page + 2)):
+                keep_idx.add(idx)
+            keep_idx.add(len(pages) - 1)
+            ordered_idx = sorted(keep_idx)
+        else:
+            ordered_idx = list(range(len(pages)))
+        prev_idx = -1
+        for idx in ordered_idx:
+            if prev_idx >= 0 and idx > prev_idx + 1:
+                omitted = idx - prev_idx - 1
+                lines.append(f"- ...（中间省略 {omitted} 集，完整列表可用 `--list-pages --json` 查看）")
+            p_item = pages[idx]
+            p_num = int(p_item.get("page") or (idx + 1))
+            p_title = str(p_item.get("part") or f"P{p_num}")
+            p_dur = bc.format_ts_label(float(p_item.get("duration") or 0))
+            if p_num == cur_page:
+                lines.append(f"- **P{p_num}（当前）** {p_title}（`{p_dur}`）")
+            else:
+                lines.append(f"- P{p_num} {p_title}（`{p_dur}`）")
+            prev_idx = idx
+        lines += [
+            "",
+            "> 提示：查看其他分集请在链接后加 `?p=<集数>` 重新运行，或用 `--list-pages --json` 获取完整分 P 列表。",
+            "",
+        ]
+
     chapters = info.get("chapters") or []
     page = info.get("page") or 1
     if chapters:
@@ -485,10 +521,83 @@ def _emit_json(payload: dict):
     print(json.dumps(payload, ensure_ascii=False))
 
 
+def run_doctor() -> dict:
+    """Offline, secret-safe environment health check."""
+    py_ver = platform.python_version()
+    req_mods = [
+        ("numpy", "numpy"),
+        ("Pillow", "PIL"),
+        ("qrcode", "qrcode"),
+    ]
+    req_status = {}
+    missing_required = []
+    for pkg_name, mod_name in req_mods:
+        ok = importlib.util.find_spec(mod_name) is not None
+        req_status[pkg_name] = ok
+        if not ok:
+            missing_required.append(pkg_name)
+
+    ff_path = shutil.which("ffmpeg")
+    fp_path = shutil.which("ffprobe")
+    ffmpeg_ok = bool(ff_path and fp_path)
+
+    ytdlp_bin = shutil.which("yt-dlp")
+    ytdlp_ok = bool(ytdlp_bin or importlib.util.find_spec("yt_dlp") is not None)
+    whisper_ok = importlib.util.find_spec("faster_whisper") is not None
+
+    env_cookie = os.environ.get("BILIBILI_COOKIE", "").strip()
+    _, raw_cookie = bc.load_cred_optional()
+    cred_path = bc.default_cred_path()
+    has_cookie = bool(raw_cookie and raw_cookie.strip())
+    if env_cookie:
+        cred_src = "env"
+    elif has_cookie and cred_path.is_file():
+        cred_src = "file"
+    else:
+        cred_src = "none"
+
+    hints = []
+    if missing_required:
+        hints.append("安装轻量必需依赖: pip install -r requirements.txt")
+    if not ffmpeg_ok:
+        hints.append(f"安装 ffmpeg/ffprobe: {bc.ffmpeg_install_hint()}")
+    if not has_cookie:
+        hints.append("如需解锁 B 站 AI 字幕与稳定 1080p，可按需扫码登录: python scripts/bili_login.py --start --json")
+
+    return {
+        "ok": True,
+        "mode": "doctor",
+        "ready": bool((not missing_required) and ffmpeg_ok),
+        "python_version": py_ver,
+        "required_packages": req_status,
+        "missing_required": missing_required,
+        "ffmpeg": {
+            "ok": ffmpeg_ok,
+            "ffmpeg": ff_path or "",
+            "ffprobe": fp_path or "",
+            "install_hint": "" if ffmpeg_ok else bc.ffmpeg_install_hint(),
+        },
+        "optional_tools": {
+            "yt-dlp": {"installed": ytdlp_ok, "path": ytdlp_bin or ""},
+            "faster-whisper": {"installed": whisper_ok},
+        },
+        "bilibili_credential": {
+            "configured": has_cookie,
+            "source": cred_src,
+            "cred_path": str(cred_path),
+            "cred_file_exists": cred_path.is_file(),
+            "online_check_cmd": "python scripts/bili_login.py --check --diagnose --json",
+        },
+        "hints": hints,
+    }
+
+
 def main():
     ap = argparse.ArgumentParser(description="单条视频完整档案（元数据 + 字幕 + 画面帧）")
-    ap.add_argument("source", help="B站链接、其他站点 URL，或本地路径")
+    ap.add_argument("source", nargs="?", default=None, help="B站链接、其他站点 URL，或本地路径")
     ap.add_argument("-o", "--out", default=str(OUT_ROOT), help="输出根目录")
+    ap.add_argument("--doctor", action="store_true", help="离线只读检查环境依赖、ffmpeg 与本地凭证配置状态")
+    ap.add_argument("--list-pages", action="store_true", help="仅查询并输出 B 站多 P 分集目录（免 ffmpeg / 免抽帧）")
     ap.add_argument("--no-frames", action="store_true", help="只取字幕不出帧")
     ap.add_argument("--whisper", action="store_true", help="无字幕时用本地 faster-whisper 转录（可选）")
     ap.add_argument("--whisper-model", default="base", help="Whisper 模型大小（默认 base）")
@@ -515,6 +624,38 @@ def main():
     _LOG_TO_STDERR = bool(a.json)
     vsf._LOG_TO_STDERR = bool(a.json)
 
+    if a.doctor:
+        try:
+            doc = run_doctor()
+            if a.json:
+                _emit_json(doc)
+            else:
+                log(f"Python: {doc['python_version']}")
+                log(f"必需依赖: {doc['required_packages']}")
+                log(f"ffmpeg/ffprobe: {'OK' if doc['ffmpeg']['ok'] else '缺失 (' + doc['ffmpeg']['install_hint'] + ')'}")
+                log(f"可选扩展: yt-dlp={doc['optional_tools']['yt-dlp']['installed']}, faster-whisper={doc['optional_tools']['faster-whisper']['installed']}")
+                log(f"B站本地凭证: source={doc['bilibili_credential']['source']}, configured={doc['bilibili_credential']['configured']}")
+                for h in doc["hints"]:
+                    log(f"建议: {h}")
+            return 0
+        finally:
+            _LOG_TO_STDERR = prev_vd_log
+            vsf._LOG_TO_STDERR = prev_vsf_log
+            vsf._COOKIE = prev_vsf_cookie
+
+    if not (a.source and str(a.source).strip()):
+        msg = "请提供视频链接、BV号或本地文件路径（环境自检请加 --doctor）"
+        try:
+            if a.json:
+                _emit_json({"ok": False, "error": msg})
+            else:
+                print(f"[失败] {msg}", file=sys.stderr)
+            return 1
+        finally:
+            _LOG_TO_STDERR = prev_vd_log
+            vsf._LOG_TO_STDERR = prev_vsf_log
+            vsf._COOKIE = prev_vsf_cookie
+
     t0 = time.time()
     src = bc.extract_source(a.source)
     tmp = None
@@ -524,8 +665,39 @@ def main():
     log("=" * 56)
 
     try:
+        if a.list_pages:
+            if not vsf.is_bili(src):
+                raise RuntimeError("--list-pages 仅支持 B 站视频链接或 BV 号")
+            bvid, _ = bc.parse_bili_ref(src)
+            if not bvid:
+                raise bc.BiliError("从链接里认不出 BV 号: %s" % src)
+            _, raw_cookie = bc.load_cred_optional()
+            effective_cookie = bc.ensure_anon_cookie(raw_cookie)
+            view = bc.get_view_or_raise(bvid, effective_cookie)
+            pages = bc.extract_pages_list(view, include_single=True)
+            total_dur = sum(float(p.get("duration") or 0) for p in pages)
+            title = (view.get("title") or "").strip()
+            author = ((view.get("owner") or {}).get("name") or "").strip()
+            if a.json:
+                _emit_json({
+                    "ok": True,
+                    "mode": "list_pages",
+                    "bvid": bvid,
+                    "title": title,
+                    "author": author,
+                    "total_pages": len(pages),
+                    "total_duration": round(total_dur, 1),
+                    "pages": pages,
+                })
+            else:
+                log(f"{title}（{bvid}，共 {len(pages)} 集）")
+                for p in pages:
+                    log(f"  [P{p['page']}] {p['part']} ({bc.format_ts_label(p['duration'])})")
+            return 0
+
         bili_view = None
         douyin_prefetched = None
+        url_meta = None
         is_anonymous_bili = False
         url_fallback = False
         if vsf.is_bili(src):
@@ -587,11 +759,11 @@ def main():
                         _emit_skip_json(probe_dir_pre, folder_name)
                     return 0
 
-                need_video = (not a.no_frames) or (not text and a.whisper)
+                need_whisper_dl = (not text) and bool(a.whisper)
                 local_vid = None
                 local_meta = {}
-                if need_video:
-                    log("[1/3] 下载（非B站源）...")
+                if need_whisper_dl:
+                    log("[1/3] 下载（非B站源，用于语音转录）...")
                     local_vid = vsf.fetch_url(src, tmp, "high")
                     local_meta = vsf.probe(str(local_vid)) or {}
 
@@ -615,11 +787,13 @@ def main():
                     "page": 1,
                     "part": "",
                     "total_pages": 1,
+                    "pages": [],
                     "cid": None,
                     "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
                     "author": url_meta.get("uploader") or "",
                     "duration": duration,
                     "desc": url_meta.get("description") or "",
+                    "chapters": url_meta.get("chapters") or [],
                     "transcript": text,
                     "segments": segs,
                     "sub_src": sub_label,
@@ -682,6 +856,7 @@ def main():
                     name_override=folder_name,
                     bili_view=bili_view,
                     douyin_item=douyin_prefetched,
+                    url_meta=url_meta,
                     must_include=chapter_anchors,
                     subtitle_strip=eff_strip,
                     subtitle_segments=info.get("segments") or [],
@@ -753,6 +928,8 @@ def main():
                 "video_kind": info.get("video_kind"),
                 "media_kind": info.get("media_kind") or "video",
                 "duration": info.get("duration"),
+                "total_pages": int(info.get("total_pages") or 1),
+                "pages": info.get("pages") or [],
                 "is_long_video": bool(info.get("sections")),
                 "sections_count": len(info.get("sections") or []),
                 "chapters_count": len(info.get("chapters") or []),
@@ -813,6 +990,8 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "video_kind": info.get("video_kind"),
         "media_kind": info.get("media_kind") or "video",
         "duration": info.get("duration"),
+        "total_pages": int(info.get("total_pages") or 1),
+        "pages": info.get("pages") or [],
         "is_long_video": bool(info.get("sections")),
         "sections_count": len(info.get("sections") or []),
         "chapters_count": len(info.get("chapters") or []),

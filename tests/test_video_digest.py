@@ -2292,5 +2292,241 @@ class TestLongVideoOptimization(VideoDigestTestBase):
         self.assertEqual(static_cnt, static_guard_cnt, f"static window stole peaks: total={static_cnt}, guard={static_guard_cnt}")
 
 
+class TestV130Features(VideoDigestTestBase):
+    def test_27_ytdlp_dual_stream_chapters_and_range_drill(self):
+        # 27a. ytdlp_meta extracts chapters, formats & http_headers
+        raw_yt = {
+            "id": "ytDual1",
+            "title": "System Architecture Deep Dive",
+            "uploader": "TechChannel",
+            "duration": 900.0,
+            "description": "Talk overview",
+            "webpage_url": "https://www.youtube.com/watch?v=ytDual1",
+            "extractor_key": "Youtube",
+            "http_headers": {"User-Agent": "MockUA/1.0", "Referer": "https://www.youtube.com/"},
+            "chapters": [
+                {"start_time": 120.0, "end_time": 420.0, "title": "Core Pipeline"},
+                {"start_time": 0.0, "end_time": 120.0, "title": "Intro"},
+            ],
+            "formats": [
+                {"format_id": "251", "url": "https://cdn.example/audio.webm", "protocol": "https", "vcodec": "none", "acodec": "opus"},
+                {"format_id": "hls1", "url": "https://cdn.example/master.m3u8", "protocol": "m3u8_native", "vcodec": "avc1", "height": 1080},
+                {"format_id": "18", "url": "https://cdn.example/360.mp4", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "width": 640, "height": 360, "tbr": 400.0, "filesize": 45_000_000},
+                {"format_id": "137", "url": "https://cdn.example/1080.mp4", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "width": 1920, "height": 1080, "tbr": 3200.0, "filesize": 360_000_000},
+            ],
+        }
+        fake_cp = subprocess.CompletedProcess([], 0, stdout=json.dumps(raw_yt), stderr="")
+        with mock.patch("video_scene_frames.run", return_value=fake_cp):
+            meta = vsf.ytdlp_meta("https://www.youtube.com/watch?v=ytDual1")
+        self.assertEqual([c["title"] for c in meta["chapters"]], ["Intro", "Core Pipeline"])
+        self.assertEqual(meta["chapters"][1]["from"], 120.0)
+        self.assertEqual(meta["extractor_key"], "Youtube")
+
+        # 27b. ytdlp_pick_streams picks direct HTTP low/high streams, single-high for tiny clip, None for HLS-only
+        streams = vsf.ytdlp_pick_streams(meta)
+        self.assertIsNotNone(streams)
+        self.assertEqual(streams["low_url"], "https://cdn.example/360.mp4")
+        self.assertEqual(streams["high_url"], "https://cdn.example/1080.mp4")
+        self.assertEqual(streams["low_q"], "640x360")
+        self.assertEqual(streams["high_q"], "1920x1080")
+        self.assertFalse(streams["prefer_single_high"])
+        self.assertIn("User-Agent: MockUA/1.0", streams["high_headers"])
+
+        tiny_meta = dict(meta, duration=10.0, formats=[
+            {"format_id": "18", "url": "https://cdn.example/360.mp4", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "width": 640, "height": 360, "filesize": 800_000},
+            {"format_id": "137", "url": "https://cdn.example/1080.mp4", "protocol": "https", "ext": "mp4", "vcodec": "avc1", "width": 1920, "height": 1080, "filesize": 4_500_000},
+        ])
+        self.assertTrue(vsf.ytdlp_pick_streams(tiny_meta)["prefer_single_high"])
+
+        hls_only = dict(meta, formats=[
+            {"format_id": "hls1", "url": "https://cdn.example/master.m3u8", "protocol": "m3u8_native", "vcodec": "avc1", "height": 1080},
+        ])
+        self.assertIsNone(vsf.ytdlp_pick_streams(hls_only))
+
+        # 27c. vsf.process uses ytdlp_download_probe + remote high_url grab_frames without fetch_url
+        probe_mp4 = Path(self.tmp) / "yt_probe.mp4"
+        probe_mp4.write_bytes(b"\x00" * 20480)
+        dl_probe_urls = []
+        grab_reqs = []
+
+        def fake_yt_dl_probe(u, dst, headers="", **kw):
+            dl_probe_urls.append(u)
+            return probe_mp4
+
+        def fake_scores(path, fps=3.0, start_sec=None, end_sec=None, headers=None):
+            if start_sec is not None:
+                ts = np.arange(float(start_sec), float(end_sec), 2.0, dtype=np.float32)
+            else:
+                ts = np.arange(1.0, 900.0, 10.0, dtype=np.float32)
+            sc = np.full(len(ts), 4.0, dtype=np.float32)
+            if len(sc) > 3:
+                sc[2] = 60.0
+            return sc, ts, np.full(len(ts), 0.2, dtype=np.float32)
+
+        def fake_grab(points, frames_dir, stream_url=None, backup_urls=None, headers="", src_path=None, gap=0.5, **kw):
+            grab_reqs.append({"stream_url": stream_url, "headers": headers, "src_path": src_path})
+            Path(frames_dir).mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in points[:4]:
+                fp = Path(frames_dir) / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (160, 90), (20, 60, 100)).save(fp)
+                out.append((t, str(fp)))
+            return out
+
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.fetch_url", side_effect=AssertionError("should NOT call fetch_url when direct streams exist")), \
+             mock.patch("video_scene_frames.ytdlp_download_probe", side_effect=fake_yt_dl_probe), \
+             mock.patch("video_scene_frames.probe", return_value={"width": 640, "height": 360, "fps": 30.0, "duration": 900.0}), \
+             mock.patch("video_scene_frames.scan_scores", side_effect=fake_scores), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab):
+            proc_res = vsf.process(
+                "https://www.youtube.com/watch?v=ytDual1",
+                self.out_dir,
+                url_meta=meta,
+                subtitle_strip="off",
+            )
+            self.assertEqual(dl_probe_urls[-1], "https://cdn.example/360.mp4")
+            self.assertEqual(grab_reqs[-1]["stream_url"], "https://cdn.example/1080.mp4")
+            self.assertIn("User-Agent: MockUA/1.0", grab_reqs[-1]["headers"])
+            self.assertIsNotNone(proc_res["url_stream"])
+
+            # 27d. vsf.drill_range uses remote direct streams for non-Bilibili URL
+            with mock.patch("video_scene_frames.ytdlp_meta", return_value=meta):
+                rng_res = vsf.drill_range(
+                    "https://www.youtube.com/watch?v=ytDual1",
+                    self.out_dir,
+                    "01:00-02:00",
+                )
+            self.assertTrue(rng_res["ok"])
+            self.assertEqual(rng_res["range"], [60.0, 120.0])
+            self.assertEqual(grab_reqs[-1]["stream_url"], "https://cdn.example/1080.mp4")
+
+            # 27e. video_digest.py passes url_meta & chapters without eager high-stream download
+            buf_vd = io.StringIO()
+            with mock.patch("video_scene_frames.ytdlp_meta", return_value=meta), \
+                 mock.patch("video_digest.fetch_ytdlp_subtitles", return_value=("Intro talk", "平台字幕", "en", [(1.0, 4.0, "Intro talk")])), \
+                 mock.patch.object(sys, "argv", [
+                     "video_digest.py", "https://www.youtube.com/watch?v=ytDual1",
+                     "-o", str(self.out_dir), "--force", "--json",
+                 ]), \
+                 contextlib.redirect_stdout(buf_vd), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                rc_vd = vd.main()
+        self.assertEqual(rc_vd, 0)
+        vd_res = json.loads(buf_vd.getvalue().strip())
+        self.assertEqual(vd_res["chapters_count"], 2)
+        md_txt = Path(vd_res["index_md"]).read_text(encoding="utf-8")
+        self.assertIn("## 视频章节", md_txt)
+        self.assertIn("Core Pipeline", md_txt)
+
+    def test_28_bili_multipart_toc_and_list_pages(self):
+        # 28a. extract_pages_list hides single-page by default, returns full list with include_single=True or multipage
+        single_view = {"title": "单P视频", "cid": 100, "duration": 90, "pages": [{"page": 1, "cid": 100, "part": "单P", "duration": 90}]}
+        self.assertEqual(bc.extract_pages_list(single_view), [])
+        self.assertEqual(len(bc.extract_pages_list(single_view, include_single=True)), 1)
+
+        mp_pages = [{"page": i, "cid": 1000 + i, "part": f"第{i}讲 专题模块", "duration": 180 + i * 5} for i in range(1, 36)]
+        mp_view = {"bvid": "BV1mp1234567", "title": "系列课程", "owner": {"name": "讲师"}, "duration": 8000, "pages": mp_pages}
+        extracted = bc.extract_pages_list(mp_view)
+        self.assertEqual(len(extracted), 35)
+        self.assertEqual(extracted[1]["part"], "第2讲 专题模块")
+
+        # 28b. render_md renders multipage TOC (with truncation for >30 pages) while keeping long-video Lx-Ly line numbers exact
+        segs = [(t, t + 6.0, f"这是第{int(t)}秒的长视频讲解内容。") for t in range(10, 1500, 30)]
+        info_long_mp = {
+            "kind": "bilibili",
+            "bvid": "BV1mp1234567",
+            "page": 25,
+            "part": "第25讲 专题模块",
+            "total_pages": 35,
+            "pages": extracted,
+            "title": "系列课程",
+            "author": "讲师",
+            "duration": 1500.0,
+            "sub_src": "CC字幕",
+            "lan": "zh",
+            "url": "https://www.bilibili.com/video/BV1mp1234567?p=25",
+            "desc": "系列课程简介",
+            "chapters": [],
+            "transcript": "".join(s[2] for s in segs),
+            "segments": segs,
+        }
+        md_mp = vd.render_md(info_long_mp, [], [])
+        self.assertIn("## 分 P 目录（共 35 集，当前 P25）", md_mp)
+        self.assertIn("**P25（当前）**", md_mp)
+        self.assertIn("中间省略", md_mp)
+        self.assertIn("## 分段导航（长视频导读）", md_mp)
+        md_lines = md_mp.splitlines()
+        for sec in info_long_mp["sections"]:
+            l0, l1 = sec["line_start"], sec["line_end"]
+            self.assertRegex("\n".join(md_lines[l0 - 1:l1]), r"^\[\d{2}:\d{2}\]")
+
+        # 28c. --list-pages --json works offline without ffmpeg
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "missing_cred.json")
+        buf = io.StringIO()
+        with mock.patch("bili_common.shutil.which", return_value=None), \
+             mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=anon"), \
+             mock.patch("bili_common.get_view_or_raise", return_value=mp_view), \
+             mock.patch.object(sys, "argv", [
+                 "video_digest.py", "https://www.bilibili.com/video/BV1mp1234567", "--list-pages", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc = vd.main()
+        self.assertEqual(rc, 0)
+        lp_res = json.loads(buf.getvalue().strip())
+        self.assertTrue(lp_res["ok"])
+        self.assertEqual(lp_res["mode"], "list_pages")
+        self.assertEqual(lp_res["total_pages"], 35)
+        self.assertEqual(len(lp_res["pages"]), 35)
+
+    def test_29_doctor_check_and_secret_safety(self):
+        # 29a. --doctor --json passes when ffmpeg & required deps exist and leaks zero secrets even with env cookie set
+        os.environ["BILIBILI_COOKIE"] = "SESSDATA=SECRET_SESS_XYZ; bili_jct=SECRET_JCT_123"
+        buf_out, buf_err = io.StringIO(), io.StringIO()
+        with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "--doctor", "--json"]), \
+             contextlib.redirect_stdout(buf_out), \
+             contextlib.redirect_stderr(buf_err):
+            rc = vd.main()
+        self.assertEqual(rc, 0)
+        raw_out = buf_out.getvalue()
+        raw_err = buf_err.getvalue()
+        self.assertNotIn("SECRET_SESS_XYZ", raw_out + raw_err)
+        self.assertNotIn("SECRET_JCT_123", raw_out + raw_err)
+        doc = json.loads(raw_out.strip())
+        self.assertTrue(doc["ok"])
+        self.assertEqual(doc["mode"], "doctor")
+        self.assertTrue(doc["ready"])
+        self.assertEqual(doc["bilibili_credential"]["source"], "env")
+        self.assertTrue(doc["bilibili_credential"]["configured"])
+
+        # 29b. Missing ffmpeg sets ready=False & includes install hint
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "no_cred.json")
+        buf_miss = io.StringIO()
+        with mock.patch("shutil.which", return_value=None), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "--doctor", "--json"]), \
+             contextlib.redirect_stdout(buf_miss), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_miss = vd.main()
+        self.assertEqual(rc_miss, 0)
+        doc_miss = json.loads(buf_miss.getvalue().strip())
+        self.assertFalse(doc_miss["ready"])
+        self.assertFalse(doc_miss["ffmpeg"]["ok"])
+        self.assertTrue(doc_miss["ffmpeg"]["install_hint"])
+        self.assertEqual(doc_miss["bilibili_credential"]["source"], "none")
+
+        # 29c. Missing source without --doctor fails cleanly with exit 1
+        buf_nosrc = io.StringIO()
+        with mock.patch.object(sys, "argv", ["video_digest.py", "--json"]), \
+             contextlib.redirect_stdout(buf_nosrc), \
+             contextlib.redirect_stderr(io.StringIO()):
+            rc_nosrc = vd.main()
+        self.assertEqual(rc_nosrc, 1)
+        self.assertFalse(json.loads(buf_nosrc.getvalue().strip())["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

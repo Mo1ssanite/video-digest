@@ -478,6 +478,37 @@ def pick_page_info(view, page=1):
     }
 
 
+def extract_pages_list(view, include_single: bool = False) -> list:
+    """Return normalized Bilibili multipage directory (empty for single-page unless include_single=True)."""
+    raw_pages = (view or {}).get("pages") or []
+    out = []
+    view_cid = (view or {}).get("cid")
+    view_dur = float((view or {}).get("duration") or 0)
+    view_title = str((view or {}).get("title") or "").strip()
+    for idx, p in enumerate(raw_pages):
+        if not isinstance(p, dict):
+            continue
+        p_num = int(p.get("page") or (idx + 1))
+        part = str(p.get("part") or "").strip() or view_title or f"P{p_num}"
+        dur = float(p.get("duration") or view_dur or 0)
+        out.append({
+            "page": p_num,
+            "cid": p.get("cid") or view_cid,
+            "part": part,
+            "duration": dur,
+        })
+    if not out and include_single and isinstance(view, dict) and view_cid:
+        out.append({
+            "page": 1,
+            "cid": view_cid,
+            "part": view_title or "P1",
+            "duration": view_dur,
+        })
+    if (not include_single) and len(out) <= 1:
+        return []
+    return out
+
+
 # ---------- Metadata ----------
 
 def get_view_detail(bvid, cookie="", rate_limit_cooldown=(90.0, 180.0)):

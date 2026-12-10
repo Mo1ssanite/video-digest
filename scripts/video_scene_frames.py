@@ -348,8 +348,27 @@ def effective_probe_timeout(duration: float, base_timeout: int = 180) -> int:
 
 # ---------- Non-Bilibili URL Support (optional yt-dlp) ----------
 
+def _normalize_ytdlp_chapters(raw_chapters) -> list:
+    out = []
+    for ch in (raw_chapters or []):
+        if not isinstance(ch, dict):
+            continue
+        try:
+            start = float(ch.get("start_time") if ch.get("start_time") is not None else ch.get("from", 0.0))
+        except (TypeError, ValueError):
+            continue
+        try:
+            end = float(ch.get("end_time") if ch.get("end_time") is not None else ch.get("to", 0.0))
+        except (TypeError, ValueError):
+            end = 0.0
+        title = str(ch.get("title") or ch.get("content") or "章节").strip()
+        out.append({"from": max(0.0, start), "to": max(0.0, end), "title": title or "章节"})
+    out.sort(key=lambda x: x["from"])
+    return out
+
+
 def ytdlp_meta(url, timeout=45) -> dict:
-    """Fetch metadata for a non-Bilibili URL via yt-dlp without downloading the video."""
+    """Fetch metadata (including chapters & format streams) for a non-Bilibili URL via yt-dlp."""
     try:
         r = run([
             "yt-dlp", "--dump-single-json", "--no-playlist",
@@ -367,9 +386,182 @@ def ytdlp_meta(url, timeout=45) -> dict:
             "duration": float(d.get("duration") or 0),
             "description": str(d.get("description") or "").strip(),
             "webpage_url": str(d.get("webpage_url") or url).strip(),
+            "chapters": _normalize_ytdlp_chapters(d.get("chapters")),
+            "formats": d.get("formats") if isinstance(d.get("formats"), list) else [],
+            "http_headers": d.get("http_headers") if isinstance(d.get("http_headers"), dict) else {},
+            "extractor_key": str(d.get("extractor_key") or d.get("extractor") or "").strip(),
         }
     except Exception:
         return {}
+
+
+def ytdlp_format_headers(headers_dict) -> str:
+    """Format HTTP headers dictionary into ffmpeg -headers CRLF string."""
+    if not isinstance(headers_dict, dict) or not headers_dict:
+        return ""
+    lines = []
+    for k, v in headers_dict.items():
+        ks = str(k or "").strip()
+        vs = str(v or "").replace("\r", " ").replace("\n", " ").strip()
+        if ks and vs:
+            lines.append(f"{ks}: {vs}\r\n")
+    return "".join(lines)
+
+
+def _is_range_direct_format(fmt: dict) -> bool:
+    if not isinstance(fmt, dict):
+        return False
+    u = str(fmt.get("url") or "").strip()
+    if not (u.startswith("http://") or u.startswith("https://")):
+        return False
+    u_path = u.split("?", 1)[0].lower()
+    if u_path.endswith(".m3u8") or u_path.endswith(".mpd"):
+        return False
+    proto = str(fmt.get("protocol") or "").strip().lower()
+    if proto and proto not in ("http", "https"):
+        return False
+    vcodec = str(fmt.get("vcodec") or "").strip().lower()
+    if vcodec == "none":
+        return False
+    return True
+
+
+def _ytdlp_est_bytes(fmt: dict, duration: float):
+    for key in ("filesize", "filesize_approx"):
+        val = fmt.get(key)
+        if val is not None:
+            try:
+                iv = int(val)
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                pass
+    try:
+        tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0.0)
+        if tbr > 0 and duration > 0:
+            return int(tbr * 1000.0 * duration / 8.0)
+    except (TypeError, ValueError):
+        pass
+    return None
+
+
+def _ytdlp_codec_rank(fmt: dict) -> int:
+    ext = str(fmt.get("ext") or "").lower()
+    vc = str(fmt.get("vcodec") or "").lower()
+    if ext == "mp4" or "avc" in vc or "h264" in vc:
+        return 3
+    if "vp9" in vc or ext == "webm":
+        return 2
+    if "av01" in vc or "av1" in vc:
+        return 1
+    return 0
+
+
+def ytdlp_pick_streams(raw_meta: dict):
+    """Select direct-HTTP low/high video streams from yt-dlp metadata; return None if unavailable."""
+    if not isinstance(raw_meta, dict):
+        return None
+    formats = [f for f in (raw_meta.get("formats") or []) if _is_range_direct_format(f)]
+    if not formats:
+        return None
+
+    dur = float(raw_meta.get("duration") or 0.0)
+    mid_low = [f for f in formats if 240 <= int(f.get("height") or 0) <= 480]
+    if mid_low:
+        low = min(
+            mid_low,
+            key=lambda f: (abs(int(f.get("height") or 0) - 360), -_ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
+        )
+    else:
+        low = min(
+            formats,
+            key=lambda f: (int(f.get("height") or 99999), -_ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
+        )
+
+    le1080 = [f for f in formats if 0 < int(f.get("height") or 0) <= 1080]
+    if le1080:
+        high = max(
+            le1080,
+            key=lambda f: (int(f.get("height") or 0), _ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
+        )
+    else:
+        high = min(
+            formats,
+            key=lambda f: (int(f.get("height") or 99999), -_ytdlp_codec_rank(f), -float(f.get("tbr") or 0.0)),
+        )
+
+    low_url = str(low.get("url") or "").strip()
+    high_url = str(high.get("url") or "").strip()
+    if not low_url or not high_url:
+        return None
+
+    base_headers = raw_meta.get("http_headers") if isinstance(raw_meta.get("http_headers"), dict) else {}
+    low_hdrs = dict(base_headers)
+    if isinstance(low.get("http_headers"), dict):
+        low_hdrs.update(low["http_headers"])
+    high_hdrs = dict(base_headers)
+    if isinstance(high.get("http_headers"), dict):
+        high_hdrs.update(high["http_headers"])
+
+    est_low = _ytdlp_est_bytes(low, dur)
+    est_high = _ytdlp_est_bytes(high, dur)
+    same_stream = low_url == high_url
+    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream)
+
+    def _fmt_q(f):
+        w, h = int(f.get("width") or 0), int(f.get("height") or 0)
+        return f"{w}x{h}" if (w and h) else (f"{h}p" if h else str(f.get("format_id") or "unknown"))
+
+    low_ext = str(low.get("ext") or "mkv").strip().lower() or "mkv"
+    high_ext = str(high.get("ext") or "mkv").strip().lower() or "mkv"
+    if low_ext not in ("mp4", "webm", "mkv", "mov"):
+        low_ext = "mkv"
+    if high_ext not in ("mp4", "webm", "mkv", "mov"):
+        high_ext = "mkv"
+
+    return {
+        "low_url": low_url,
+        "high_url": high_url,
+        "low_ext": low_ext,
+        "high_ext": high_ext,
+        "low_q": _fmt_q(low),
+        "high_q": _fmt_q(high),
+        "low_headers": ytdlp_format_headers(low_hdrs),
+        "high_headers": ytdlp_format_headers(high_hdrs),
+        "width": int(high.get("width") or low.get("width") or 0),
+        "height": int(high.get("height") or low.get("height") or 0),
+        "duration": dur,
+        "same_stream": same_stream,
+        "prefer_single_high": prefer_single_high,
+        "est_low_bytes": est_low,
+        "est_high_bytes": est_high,
+    }
+
+
+def ytdlp_download_probe(stream_url, dst, headers="", retries=2, timeout=180):
+    """Download direct HTTP video stream via ffmpeg stream copy (preserves source container)."""
+    url = str(stream_url or "").strip()
+    if not url:
+        raise RuntimeError("外链探路流地址为空")
+    dst = Path(dst)
+    last = ""
+    for attempt in range(max(1, retries)):
+        _unlink_quiet(dst)
+        cmd = ["ffmpeg", "-v", "error", "-y"]
+        if headers:
+            cmd += ["-headers", headers]
+        cmd += ["-i", url, "-c", "copy", str(dst)]
+        try:
+            r = run(cmd, timeout=timeout)
+            if dst.exists() and dst.stat().st_size >= 10240:
+                return dst
+            last = (r.stderr or "").strip()[:300] or f"exit={r.returncode}"
+        except subprocess.TimeoutExpired:
+            last = f"timeout ({timeout}s)"
+        _unlink_quiet(dst)
+        if attempt < retries - 1:
+            time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError(f"外链探路流下载失败（已试 {retries} 次）: {last}")
 
 
 def url_folder_name(url, meta=None) -> str:
@@ -1257,6 +1449,7 @@ def process(
     name_override=None,
     bili_view=None,
     douyin_item=None,
+    url_meta=None,
     must_include=None,
     subtitle_strip="off",
     subtitle_segments=None,
@@ -1265,6 +1458,7 @@ def process(
     tmpdir = None
     bili = None
     dy = None
+    url_stream = None
     name = None
     outroot = Path(outroot)
 
@@ -1439,8 +1633,8 @@ def process(
         elif is_url(src):
             bc.require_ffmpeg(need_ffprobe=True)
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
-            url_meta = {} if name_override else ytdlp_meta(src)
-            name = name_override or url_folder_name(src, url_meta)
+            raw_url_meta = url_meta if isinstance(url_meta, dict) else ({} if name_override else ytdlp_meta(src))
+            name = name_override or url_folder_name(src, raw_url_meta)
             if not force and bc.frames_done(outroot / name):
                 log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
                 prev_frames, prev_sheets, prev_layout = [], [], {}
@@ -1454,19 +1648,53 @@ def process(
                         prev_layout = j.get("sheet_layout") or {}
                         prev_strips = j.get("subtitle_strips") or []
                         prev_det = j.get("hard_sub_detection")
-                        meta = j.get("probe") or {"duration": url_meta.get("duration") or 0}
+                        meta = j.get("probe") or {"duration": raw_url_meta.get("duration") or 0}
                     except Exception:
-                        meta = {"duration": url_meta.get("duration") or 0}
+                        meta = {"duration": raw_url_meta.get("duration") or 0}
                 else:
-                    meta = {"duration": url_meta.get("duration") or 0}
+                    meta = {"duration": raw_url_meta.get("duration") or 0}
                 return {
                     "meta": meta, "name": name, "points": [],
                     "frames": prev_frames, "contact_sheets": prev_sheets,
                     "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
                     "hard_sub_detection": prev_det, "skipped": True,
                 }
-            log("[1/4] 下载探路流（最低清晰度）...")
-            probe_file = fetch_url(src, tmpdir, "low")
+            url_stream = ytdlp_pick_streams(raw_url_meta)
+            probe_file = None
+            if url_stream:
+                url_dur = float(url_stream.get("duration") or raw_url_meta.get("duration") or 0.0)
+                url_timeout = effective_probe_timeout(url_dur)
+                ext_tag = (url_stream.get("high_ext") if (url_stream.get("prefer_single_high") and not dry) else url_stream.get("low_ext")) or "mkv"
+                try:
+                    if url_stream.get("prefer_single_high") and not dry:
+                        log(f"[1/4] 外链：探路+取帧合并直拉（{url_stream['high_q']}，免逐帧 seek）...")
+                        t0 = time.time()
+                        probe_file = ytdlp_download_probe(
+                            url_stream["high_url"],
+                            tmpdir / f"probe.{ext_tag}",
+                            headers=url_stream.get("high_headers") or "",
+                            timeout=url_timeout,
+                        )
+                        size_mb = probe_file.stat().st_size / 1024 / 1024
+                        log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+                    else:
+                        log(f"[1/4] 外链：下探路流（{url_stream['low_q']} 整段）...")
+                        t0 = time.time()
+                        probe_file = ytdlp_download_probe(
+                            url_stream["low_url"],
+                            tmpdir / f"probe.{ext_tag}",
+                            headers=url_stream.get("low_headers") or "",
+                            timeout=url_timeout,
+                        )
+                        size_mb = probe_file.stat().st_size / 1024 / 1024
+                        log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+                except Exception as e:
+                    log(f"      [回退] 外链直链探路失败（{e}），改用 yt-dlp 下载探路...")
+                    url_stream = None
+                    probe_file = None
+            if probe_file is None:
+                log("[1/4] 下载探路流（最低清晰度）...")
+                probe_file = fetch_url(src, tmpdir, "low")
             meta = probe(probe_file)
             if not meta or not meta.get("duration"):
                 raise RuntimeError(f"读不出视频元数据: {probe_file}")
@@ -1525,6 +1753,8 @@ def process(
             real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
         elif dy:
             real_dur = float(dy.get("duration_stream") or dy.get("duration") or meta.get("duration") or 0)
+        elif url_stream:
+            real_dur = float(url_stream.get("duration") or meta.get("duration") or 0)
         else:
             real_dur = float(meta.get("duration") or 0)
         if real_dur > 0.2:
@@ -1576,6 +1806,27 @@ def process(
                     gap=gap,
                     reuse_existing=not force,
                 )
+            log(f"      用时 {time.time() - t0:.1f}s")
+        elif url_stream:
+            if url_stream.get("prefer_single_high") or url_stream.get("same_stream"):
+                log(f"[4/4] 直接从本地已拉取的高清流截帧（{url_stream['high_q']}，零额外流量）...")
+                t0 = time.time()
+                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
+            else:
+                log(f"[4/4] 按需取帧（对着 {url_stream['high_q']} 外链直链逐个 seek，不下载整段）...")
+                t0 = time.time()
+                frames = grab_frames(
+                    points,
+                    outdir / "frames",
+                    stream_url=url_stream["high_url"],
+                    headers=url_stream.get("high_headers") or "",
+                    gap=gap,
+                    reuse_existing=not force,
+                )
+                if not frames and points:
+                    log("      [回退] 外链远程 Range 取帧失败，改为 yt-dlp 下载高清流本地截帧...")
+                    full_file = fetch_url(src, tmpdir, "high")
+                    frames = grab_frames(points, outdir / "frames", src_path=full_file, reuse_existing=not force)
             log(f"      用时 {time.time() - t0:.1f}s")
         else:
             if is_url(src):
@@ -1633,6 +1884,10 @@ def process(
                 k: dy[k]
                 for k in ("aweme_id", "title", "author", "media_kind", "low_q", "high_q", "codec", "same_stream")
             } if dy else None,
+            "url_stream": {
+                k: url_stream[k]
+                for k in ("low_q", "high_q", "width", "height", "prefer_single_high", "same_stream")
+            } if url_stream else None,
             "video_kind": kind,
             "avg_change_area": round(avg_area, 3),
             "params": {
@@ -1820,6 +2075,7 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
     try:
         bili = None
         dy = None
+        url_stream = None
         src_path = None
         if is_bili(src):
             log("[1/2] B站：取元数据与流地址（跳过探路流）...")
@@ -1835,12 +2091,17 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
             real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0)
         elif is_url(src):
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_at_"))
-            url_meta = {} if name_override else ytdlp_meta(src)
+            url_meta = ytdlp_meta(src)
             name = name_override or url_folder_name(src, url_meta)
-            log("[1/2] 下载高清流用于定点抽帧...")
-            src_path = fetch_url(src, tmpdir, "high")
-            meta = probe(src_path) or {}
-            real_dur = float(meta.get("duration") or url_meta.get("duration") or 0)
+            url_stream = ytdlp_pick_streams(url_meta)
+            if url_stream:
+                log(f"[1/2] 外链：解析高画质直链（{url_stream['high_q']}，跳过整片下载）...")
+                real_dur = float(url_stream.get("duration") or url_meta.get("duration") or 0)
+            else:
+                log("[1/2] 下载高清流用于定点抽帧...")
+                src_path = fetch_url(src, tmpdir, "high")
+                meta = probe(src_path) or {}
+                real_dur = float(meta.get("duration") or url_meta.get("duration") or 0)
         else:
             src_path = Path(src)
             if not src_path.exists():
@@ -1874,6 +2135,17 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
                 headers=dc.ff_headers(),
                 gap=gap,
             )
+        elif url_stream:
+            frames = grab_frames(
+                points, outdir / "frames",
+                stream_url=url_stream["high_url"],
+                headers=url_stream.get("high_headers") or "",
+                gap=gap,
+            )
+            if not frames and points:
+                log("      [回退] 外链定点 Range 取帧失败，改为 yt-dlp 下载高清流本地截帧...")
+                src_path = fetch_url(src, tmpdir, "high")
+                frames = grab_frames(points, outdir / "frames", src_path=src_path)
         else:
             frames = grab_frames(points, outdir / "frames", src_path=src_path)
 
@@ -2323,9 +2595,17 @@ def drill_range(
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_rng_"))
             url_meta = ytdlp_meta(origin_src)
             name = (archive_dir.name if archive_dir else None) or url_folder_name(origin_src, url_meta)
-            local_path = fetch_url(origin_src, tmpdir, "high")
-            pm = probe(local_path) or {}
-            real_dur = float(pm.get("duration") or url_meta.get("duration") or 0.0)
+            url_stream = ytdlp_pick_streams(url_meta)
+            if url_stream:
+                real_dur = float(url_stream.get("duration") or url_meta.get("duration") or 0.0)
+                low_urls = [url_stream["low_url"]]
+                low_headers = url_stream.get("low_headers") or ""
+                high_urls = [url_stream["high_url"]]
+                high_headers = url_stream.get("high_headers") or ""
+            else:
+                local_path = fetch_url(origin_src, tmpdir, "high")
+                pm = probe(local_path) or {}
+                real_dur = float(pm.get("duration") or url_meta.get("duration") or 0.0)
         else:
             lp = Path(origin_src)
             if not lp.exists():
@@ -2362,7 +2642,13 @@ def drill_range(
                 if len(scores) > 0:
                     break
             if len(scores) == 0:
-                raise RuntimeError(f"远程区间扫描失败（{start_s:.1f}s-{end_s:.1f}s），请稍后重试")
+                if is_url(origin_src) and not local_path:
+                    log(f"      [回退] 外链远程区间扫描失败，改用 yt-dlp 下载高清流扫描（{start_s:.1f}s-{end_s:.1f}s）...")
+                    local_path = fetch_url(origin_src, tmpdir, "high")
+                    low_urls, high_urls = [], []
+                    scores, times, areas = scan_scores(local_path, fps=eff_fps, start_sec=start_s, end_sec=end_s)
+                if len(scores) == 0:
+                    raise RuntimeError(f"远程区间扫描失败（{start_s:.1f}s-{end_s:.1f}s），请稍后重试")
         else:
             scores, times, areas = scan_scores(
                 local_path,
@@ -2431,6 +2717,16 @@ def drill_range(
                     gap=gap,
                     reuse_existing=True,
                 )
+                if not new_got and is_url(origin_src):
+                    log("      [回退] 外链区间远程取帧失败，改为 yt-dlp 下载高清流本地截帧...")
+                    if not local_path:
+                        local_path = fetch_url(origin_src, tmpdir, "high")
+                    new_got = grab_frames(
+                        missing_points,
+                        outdir / "frames",
+                        src_path=local_path,
+                        reuse_existing=True,
+                    )
             else:
                 new_got = grab_frames(
                     missing_points,

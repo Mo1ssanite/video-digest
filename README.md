@@ -2,17 +2,17 @@
 
 # video-digest
 
-面向 AI Agent 的轻量看视频 Skill & CLI——直接丢进 B 站、抖音或本地视频链接/口令，省流取帧、默认免本地转录、画字互校，不绑特定桌面客户端。
+中文 | [English](README_EN.md)
 
-*Lightweight video-reading Agent Skill & CLI for Bilibili, Douyin, web links, and local videos.*
+面向 AI Agent 的轻量看视频 Skill & CLI——直接丢进 B 站、抖音、YouTube 或本地视频链接/口令，省流取帧、默认免本地转录、画字互校，不绑特定桌面客户端。
 
 [![CI](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml/badge.svg)](https://github.com/Mo1ssanite/video-digest/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)
-![Platforms](https://img.shields.io/badge/Platforms-Bilibili%20%7C%20Douyin%20%7C%20Local-FB7299?style=flat-square)
+![Platforms](https://img.shields.io/badge/Platforms-Bilibili%20%7C%20Douyin%20%7C%20YouTube%20%7C%20Local-FB7299?style=flat-square)
 ![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-black?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-[核心优势](#核心优势) · [支持来源](#支持来源) · [实测参考](#实测参考) · [快速开始](#快速开始) · [工作原理](#工作原理) · [登录 B 站](#登录-b-站可选) · [CLI 参考](#cli-参考)
+[核心优势](#核心优势) · [输出预览](#输出预览) · [支持来源](#支持来源) · [实测参考](#实测参考) · [快速开始](#快速开始) · [工作原理](#工作原理) · [登录 B 站](#登录-b-站可选) · [CLI 参考](#cli-参考)
 
 </div>
 
@@ -28,11 +28,19 @@
 
 | 维度 | 机制 | 实际收益 |
 | :--- | :--- | :--- |
-| **省流直达** | B 站与抖音通用双策略：长片 `360p/540p` 探路 + `1080p` 按需 `Range` 截单帧（官方 CDN 优先、PCDN 降权）；小体积/近体积短片（高清流 ≤ `12 MB` 或与低清接近）直接合并直拉本地截帧 | 长片不拖无用高清整片，短片免去多次远程 seek、速度更快 |
-| **低本机开销** | 优先读取平台字幕与画面硬字幕，默认不跑本地 Whisper / OCR；仅依赖 `ffmpeg` 与 3 个轻量 Python 包 | 不占显存、不拉满 CPU，普通轻薄本无感运行（无字幕时再可选 `--whisper`） |
+| **省流直达** | B 站、抖音与 YouTube/`yt-dlp` 直链通用双策略：长片低清探路 + 高清按需 `Range` 截单帧（官方 CDN 优先、PCDN 降权）；小体积/近体积短片（高清流 ≤ `12 MB` 或与低清接近）直接合并直拉本地截帧 | 长片不拖无用高清整片，短片免去多次远程 seek、速度更快 |
+| **低本机开销** | 优先读取平台字幕与画面硬字幕，默认不跑本地 Whisper / OCR；仅依赖 `ffmpeg` 与 3 个轻量 Python 包，提供 `--doctor` 一键体检 | 不占显存、不拉满 CPU，普通轻薄本无感运行（无字幕时再可选 `--whisper`） |
 | **省 Token 读图与渐进精读** | 8×8 分块检测 + 视觉指向词软加权 + 3 分钟以上动态窗口局部归一化与轮转选点（防高能混剪挤占讲解段）+ 6 帧去重；60s 内封顶 8～18 帧，20m+ 阶梯 54～90 帧并附 `index.md` 精确行号导读表，支持 `--range` 远程局部下钻 | 兼顾首遍覆盖率与极少 Token，超长视频不“中间遗忘”，重点段落可零整片重下二次加密 |
 | **AI 字幕画字互校** | 无 OCR 自动探测底部硬字幕，零额外流量拼出 `≤3` 张条带图（无硬字幕自动跳过）；可疑词用 `--find --crop bottom` 批量复用或放大核对 | 专门解决 AI 字幕专有名词、英文、数字同音误识，又不多耗看图成本 |
-| **口令直塞、跨端通用** | 直接粘贴 B 站 / 抖音 App 整段分享口令；抖音免登录支持视频与免 `ffmpeg` 图文；B 站扫码一次自动补指纹并 24h 续期 | 纯 `SKILL.md` + CLI，不绑桌面客户端、无需录屏权限，兼容主流 Agent |
+| **口令直塞、跨端通用** | 直接粘贴 B 站 / 抖音 App 整段分享口令；B 站多 P 自动附带分 P 目录（或 `--list-pages` 单查）；抖音免登录支持视频与免 `ffmpeg` 图文；B 站扫码一次自动补指纹并 24h 续期 | 纯 `SKILL.md` + CLI，不绑桌面客户端、无需录屏权限，兼容主流 Agent |
+
+---
+
+## 输出预览
+
+真实产物由两张小图 + 一份结构化索引组成（左：`sheets/sheet_01.jpg` 自适应联系表；右：`sheets/sub_strip_01.jpg` 自动硬字幕条带与归档文件说明）：
+
+![video-digest 输出预览](docs/assets/preview-output.png)
 
 ---
 
@@ -40,10 +48,10 @@
 
 | 视频来源 | 开箱默认能力 | 可选增强 |
 | :--- | :--- | :--- |
-| **B 站**（普通链 / `b23.tv` / 口令 / `?p=N`） | 免登录抽帧、章节目录（必抽）、官方 AI 总结（单独标注）、置顶/热评与公开字幕 | 扫码登录解锁 B 站 AI 字幕与稳定 `1080p` 流 |
+| **B 站**（普通链 / `b23.tv` / 口令 / `?p=N`） | 免登录抽帧、多 P 分集目录（支持 `--list-pages`）、章节目录（必抽）、官方 AI 总结（单独标注）、置顶/热评与公开字幕 | 扫码登录解锁 B 站 AI 字幕与稳定 `1080p` 流 |
 | **抖音**（口令 / `v.douyin.com` / 视频 / 图文） | 免登录直连（无额外依赖）：并发探流、小/近体积单流直拉、长片双流 `Range`、竖屏硬字幕带校准；图文免 `ffmpeg` 按序号拼联系表 | 无字幕视频如需全片逐字转写可加 `--whisper` |
+| **其他网站**（YouTube 等，需可选 `yt-dlp`） | `yt-dlp -j` 提取标题、章节与站内 VTT/SRT 字幕；有直链时自动走低清探路 + 高清 `Range` 单帧与 `--range` 远程下钻，无直链自动回退整段下载 | `--whisper` 兜底转录 |
 | **本地视频**（`.mp4` 等常见格式） | 直接分块抽帧、自适应联系表与自动硬字幕条带 | `--whisper` 本地语音转录（保留时间轴） |
-| **其他网站**（YouTube 等） | 安装可选 `yt-dlp` 后自动拉取真实标题、站内 VTT/SRT 字幕与抽帧 | `--whisper` 兜底转录 |
 
 ---
 
@@ -85,7 +93,7 @@
 1. **安装技能目录**：优先执行 `npx skills add Mo1ssanite/video-digest`；若环境无 `npx` 或宿主使用自有技能目录，则 `git clone https://github.com/Mo1ssanite/video-digest.git` 到对应 `skills/video-digest`（如 `~/.agents/skills/video-digest`、`~/.claude/skills/video-digest` 等）。
 2. **安装轻量 Python 依赖**：在技能目录执行 `pip install -r requirements.txt`（仅 `numpy`、`Pillow`、`qrcode` 三个包）。**不要默认安装 `faster-whisper` 与 `yt-dlp`**——日常看 B 站、抖音均无需二者，仅在用户需要本地转写或解析 YouTube 等其他网页时按需安装。
 3. **检查 `ffmpeg` / `ffprobe`**：检查二者是否在 `PATH` 中（仅处理抖音图文笔记时无需 `ffmpeg`）；若缺失，征得用户同意后按系统安装（Windows: `winget install Gyan.FFmpeg`，macOS: `brew install ffmpeg`，Ubuntu/Debian: `sudo apt install ffmpeg`）。
-4. **验证可用**：运行 `python -m unittest discover -s tests` 确认通过，并运行 `python scripts/bili_login.py --check --json` 检查登录状态（**严禁在终端或回复中打印任何 Cookie / 密钥**）。
+4. **验证可用**：运行 `python scripts/video_digest.py --doctor --json` 检查环境与依赖是否齐备，并运行 `python -m unittest discover -s tests` 确认单测通过（**严禁在终端或回复中打印任何 Cookie / 密钥**）。
 5. **按需引导 B 站扫码登录**：告知用户公开 B 站与抖音链接免登录即可使用；若用户希望获取 B 站 AI 字幕与稳定 `1080p`，再通过非阻塞命令 `python scripts/bili_login.py --start --json` 生成二维码供用户扫码，并调用 `python scripts/bili_login.py --poll <qrcode_key> --json` 完成落盘。后续看视频请遵循本仓库 [SKILL.md](SKILL.md) 的两段式看图流程。
 
 ### 方式 2：手动安装（命令行）
@@ -198,10 +206,13 @@ export BILIBILI_COOKIE="SESSDATA=xxx; bili_jct=xxx"
 ### 常用命令
 
 ```bash
-# 1. 生成完整档案（B 站普通链 / b23.tv / ?p=N / 抖音分享口令或短链 / 本地视频 / 外链）
+# 1. 环境体检 / 查看 B 站多 P 目录 / 生成完整档案
+python scripts/video_digest.py --doctor --json
+python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD" --list-pages --json
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD"
 python scripts/video_digest.py "https://www.bilibili.com/video/BV1xx411c7mD?p=2"
 python scripts/video_digest.py "复制打开抖音，看看【示例作品】 https://v.douyin.com/Example123/" --json
+python scripts/video_digest.py "https://www.youtube.com/watch?v=ExampleID" --json
 python scripts/video_digest.py "./demo.mp4" --json
 
 # 2. 纯画面抽帧、AI 字幕反查与长视频局部区间下钻
@@ -215,6 +226,8 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 
 | 参数 | 适用脚本 | 说明 |
 | :--- | :--- | :--- |
+| `--doctor` | `video_digest.py` | 离线只读体检（检查 Python、依赖包、`ffmpeg`、`yt-dlp`/`faster-whisper` 与本地凭证配置状态） |
+| `--list-pages` | `video_digest.py` | 仅获取并输出 B 站多 P 分集目录（免 `ffmpeg`、免抽帧） |
 | `-o <dir>` / `VIDEO_DIGEST_OUT` | 两者 | 指定输出根目录（默认为当前目录下的 `./video-digest-out`） |
 | `--max-frames` | 两者 | 最大关键帧预算（默认按片长自适应：60s 内 8～18 帧、1–20m 为 40/60 帧、20m+ 阶梯 54/72/90 帧） |
 | `--fps` | `video_scene_frames.py` | 探路采样帧率（默认自适应：`≤20m` 3.0fps、`20–60m` 1.5fps、`>60m` 1.0fps） |

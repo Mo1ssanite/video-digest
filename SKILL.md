@@ -18,8 +18,8 @@ description: >-
 | 需求类型 | 命令入口 | 说明 |
 |---|---|---|
 | **只看画面**（穿搭、舞蹈、动作、镜头构图、UI 操作录屏） | `python scripts/video_scene_frames.py <src> --json` | 不取字幕，直接分块差分抽帧 + 拼联系表 |
-| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md` |
-| **只要字幕不要图** | `python scripts/video_digest.py <src> --no-frames --json` | 只拉平台字幕并整理成带 `[mm:ss]` 分段的 `index.md` |
+| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md`（多 P 自动附分集目录） |
+| **只查 B 站多 P 分集目录 / 只取字幕不要图** | `python scripts/video_digest.py <src> --list-pages --json` 或 `--no-frames --json` | 免 `ffmpeg` 快速看多 P 集数时长，或只拉字幕整理 `index.md` |
 | **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 从归档字幕反查精确秒数，复用或补抽高清帧并输出底部放大裁切图 |
 | **局部区间高密度下钻** | `python scripts/video_scene_frames.py <档案目录或原链> --range 35:00-55:00 --json` | 零整片重下，仅通过远程 Range 局部扫描指定时间段，复用已有帧并输出独立区间联系表 |
 | **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --crop bottom --json` | 跳过全片探路，直接截取指定 1～2 秒的 1080p 原帧（可选局部放大） |
@@ -32,7 +32,7 @@ description: >-
 
 ## 2. Agent 标准工作流
 
-> **首次自检**：先在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若脚本报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
+> **首次自检**：可先运行 `python scripts/video_digest.py --doctor --json` 检查环境与凭证；缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
 
 1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`、App 整段分享口令、抖音视频与免 `ffmpeg` 图文、本地文件；`-o` 或 `VIDEO_DIGEST_OUT` 指定输出目录，默认 `./video-digest-out`）：
    ```bash
