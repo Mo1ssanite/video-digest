@@ -12,7 +12,7 @@ Lightweight video-reading Agent Skill & CLI for AI Agents — turn Bilibili, Dou
 ![Agent Skill](https://img.shields.io/badge/Agent%20Skill-SKILL.md-black?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green?style=flat-square)
 
-[Key Highlights](#key-highlights) · [Output Preview](#output-preview) · [Supported Sources](#supported-sources) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [CLI Reference](#cli-reference)
+[Key Highlights](#key-highlights) · [Output Preview](#output-preview) · [Supported Sources](#supported-sources) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [How It Works](#how-it-works) · [CLI Reference](#cli-reference)
 
 </div>
 
@@ -52,6 +52,21 @@ A typical archive pairs an adaptive timestamped contact sheet (`sheets/sheet_01.
 | **Douyin** (share text / `v.douyin.com` / video / image post) | Login-free stdlib resolver: concurrent stream probing, single-stream short-clip fast path, ffmpeg-free contact sheets for image posts | `--whisper` for local ASR when no captions exist |
 | **YouTube & Other Sites** (via optional `yt-dlp`) | `yt-dlp -j` metadata, chapters, VTT/SRT captions; automatically uses low-res probe + HTTP Range `1080p` seeking when direct HTTP streams are present (falls back cleanly when only HLS/DASH manifests exist) | `--whisper` fallback when no platform captions exist |
 | **Local Videos** (`.mp4`, `.mkv`, etc.) | Block-diff keyframe extraction, adaptive contact sheets, automatic hard-subtitle strips | `--whisper` local transcription with timestamps |
+
+---
+
+## Benchmarks
+
+Measured on a standard residential broadband connection (reproducible locally via `python scripts/smoke_local.py`):
+
+| Scenario | Stream Strategy | Output | Elapsed |
+| :--- | :--- | :--- | ---: |
+| **12s Local Synthetic Hard-Sub Clip** | Local decode + edge-diff strips | `4` frames / `1` contact sheet + `1` strip (`0` warnings) | `1.11s` |
+| **11s Bilibili Short Video** (no captions) | Single-stream `2.6 MB` (`wbi/v2` early stop) | `3` frames / `1` contact sheet (`0` warnings) | `4.27s` |
+| **24.1m Bilibili Long Video** (AI captions) | `360p` probe `22.7 MB` + `1080p` Range seeks + nav table | `54` frames / `6` sheets + `3` strips + `7,812` chars (`0` warnings) | `86.67s` |
+| **24.1m `--range 10:00-12:00` Drill-Down** | Remote Range rescan; reused `6` frames + grabbed `11` | `2` isolated range sheets + excerpt | `33.89s` |
+| **6.6s Douyin 4K Portrait Clip** | Skipped `51.5 MB` source; single `1080p` `2.8 MB` pull | `4` frames / `1` `2×2` contact sheet | `5.3s` |
+| **535.7s Douyin Landscape Tutorial** | Single `720p` `31.4 MB` pull + zero-bandwidth strips | `39` frames / `5` sheets + `3` strips (`48` cues) | `41.9s` |
 
 ---
 
@@ -143,4 +158,5 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 
 - **Source Attribution**: `index.md` separates primary materials (metadata, captions, frames), deterministic processing (sections, grids), and platform AI summaries so downstream reasoning preserves provenance.
 - **Compliance**: Bilibili and Douyin adapters access publicly visible data only and do not bypass login gates, private permissions, or CAPTCHAs.
+- **Local Live Regression**: Run `python scripts/smoke_local.py --skip-long` (or full suite) locally before releases; kept out of GitHub CI to avoid datacenter IP rate limits.
 - License: [MIT](LICENSE)

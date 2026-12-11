@@ -1030,6 +1030,50 @@ class TestV130Features(VideoDigestTestBase):
         self.assertEqual(len(cached["frames"]), 1)
         self.assertEqual(cached["meta"]["width"], 1920)
 
+    def test_32_smoke_local_cli_and_report_format(self):
+        import smoke_local as sl  # noqa: E402
+
+        # 32a. --list prints built-in cases cleanly
+        buf_list = io.StringIO()
+        with mock.patch.object(sys, "argv", ["smoke_local.py", "--list"]), \
+             contextlib.redirect_stdout(buf_list):
+            rc_list = sl.main()
+        self.assertEqual(rc_list, 0)
+        self.assertIn("bili_short_nosub", buf_list.getvalue())
+        self.assertIn("bili_long_video", buf_list.getvalue())
+
+        # 32b. --cases + --json runs mocked cases & produces valid summary + Markdown report
+        fake_lp_out = json.dumps({
+            "ok": True, "mode": "list_pages", "total_pages": 4, "total_duration": 1304.0,
+        })
+        fake_bili_out = json.dumps({
+            "ok": True, "out_dir": "", "index_md": "", "frame_count": 4,
+            "contact_sheets": ["s1.jpg"], "subtitle_strips": [],
+            "subtitle_source": "无字幕", "subtitle_chars": 0, "duration": 11.0,
+        })
+
+        def fake_subproc(cmd, **kw):
+            if "--list-pages" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=fake_lp_out + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout=fake_bili_out + "\n", stderr="直拉流 2.6MB，用时 0.7s\n")
+
+        buf_json = io.StringIO()
+        with mock.patch("smoke_local.subprocess.run", side_effect=fake_subproc), \
+             mock.patch.object(sys, "argv", [
+                 "smoke_local.py", "--cases", "bili_short_nosub,bili_multipage_list", "--json",
+             ]), \
+             contextlib.redirect_stdout(buf_json):
+            rc_run = sl.main()
+        self.assertEqual(rc_run, 0)
+        rep = json.loads(buf_json.getvalue().strip())
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["passed"], 2)
+        self.assertEqual(rep["results"][0]["warnings"], 0)
+        self.assertEqual(rep["results"][0]["bw_note"], "单流 2.6MB")
+        md_tbl = sl.format_markdown_report(rep["results"])
+        self.assertIn("| `bili_short_nosub` | PASS |", md_tbl)
+        self.assertIn("| `bili_multipage_list` | PASS |", md_tbl)
+
 
 if __name__ == "__main__":
     unittest.main()
