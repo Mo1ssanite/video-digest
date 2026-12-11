@@ -28,7 +28,7 @@ import bili_common as bc
 import douyin_common as dc
 import video_scene_frames as vsf
 
-OUT_ROOT = Path(os.environ.get("VIDEO_DIGEST_OUT") or "./video-digest-out")
+OUT_ROOT = bc.default_out_root()
 _LOG_TO_STDERR = False
 
 
@@ -65,7 +65,7 @@ def gather_bili(
     desc = (view.get("desc") or "").strip()
 
     text, src_label, lan, segs = bc.get_subtitles_full(
-        bvid, cid, aid, cookie, warn_fn=log
+        bvid, cid, aid, cookie, warn_fn=log, duration=duration
     )
     if not text and cid and enable_whisper:
         log("[字幕] 平台无可用字幕，尝试 faster-whisper 转录...")
@@ -595,7 +595,7 @@ def run_doctor() -> dict:
 def main():
     ap = argparse.ArgumentParser(description="单条视频完整档案（元数据 + 字幕 + 画面帧）")
     ap.add_argument("source", nargs="?", default=None, help="B站链接、其他站点 URL，或本地路径")
-    ap.add_argument("-o", "--out", default=str(OUT_ROOT), help="输出根目录")
+    ap.add_argument("-o", "--out", default=None, help="输出根目录（默认 ./video-digest-out；在技能目录内执行时自动落至 ~/video-digest-out）")
     ap.add_argument("--doctor", action="store_true", help="离线只读检查环境依赖、ffmpeg 与本地凭证配置状态")
     ap.add_argument("--list-pages", action="store_true", help="仅查询并输出 B 站多 P 分集目录（免 ffmpeg / 免抽帧）")
     ap.add_argument("--no-frames", action="store_true", help="只取字幕不出帧")
@@ -657,6 +657,7 @@ def main():
             vsf._COOKIE = prev_vsf_cookie
 
     t0 = time.time()
+    out_root = Path(a.out) if a.out else bc.default_out_root()
     src = bc.extract_source(a.source)
     tmp = None
 
@@ -751,7 +752,7 @@ def main():
                 folder_name = vsf.url_folder_name(src, url_meta)
                 text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
-                probe_dir_pre = Path(a.out) / folder_name
+                probe_dir_pre = out_root / folder_name
                 if not a.force and bc.already_processed(probe_dir_pre):
                     log("[跳过] 已有档案：%s" % probe_dir_pre)
                     log("        要重跑加 --force")
@@ -818,7 +819,7 @@ def main():
         if is_anonymous_bili and not info.get("transcript"):
             log("[提示] 当前未登录 B 站，AI 字幕和部分高清流通常需要登录；可运行 python scripts/bili_login.py 扫码一次。")
 
-        probe_dir = Path(a.out) / folder_name
+        probe_dir = out_root / folder_name
         if not a.force and bc.already_processed(probe_dir):
             log("[跳过] 已有档案：%s" % probe_dir)
             log("        要重跑加 --force")
@@ -843,7 +844,7 @@ def main():
 
                 got = vsf.process(
                     process_src,
-                    Path(a.out),
+                    out_root,
                     max_frames=a.max_frames,
                     default_max_frames=40,
                     min_gap=None,
@@ -868,7 +869,7 @@ def main():
                 info["subtitle_strips"] = got.get("subtitle_strips") or []
                 info["hard_sub_detection"] = got.get("hard_sub_detection")
                 info["video_kind"] = got.get("video_kind")
-                out = Path(a.out) / got["name"]
+                out = out_root / got["name"]
             except Exception as e:
                 log("[抽帧] 失败（不影响字幕档案）: %s" % e)
 

@@ -236,6 +236,18 @@ def default_cred_path() -> Path:
     return Path.home() / ".bilibili-cli" / "credential.json"
 
 
+def default_out_root(cwd=None, skill_root=None) -> Path:
+    """Return default output root; redirect inside-skill-root runs to ~/video-digest-out."""
+    env_out = os.environ.get("VIDEO_DIGEST_OUT", "").strip()
+    if env_out:
+        return Path(env_out).expanduser()
+    cur = Path(cwd or Path.cwd()).resolve()
+    root = Path(skill_root or Path(__file__).resolve().parent.parent).resolve()
+    if cur == root or root in cur.parents:
+        return Path.home() / "video-digest-out"
+    return Path("./video-digest-out")
+
+
 def _cookie_from_dict(c: dict) -> str:
     return "; ".join(
         f"{k}={v}"
@@ -1272,23 +1284,31 @@ def extract_wbi_key(img_url: str, sub_url: str) -> str:
     return "".join(raw[i] for i in _WBI_MIXIN_TAB if i < len(raw))[:32]
 
 
-def get_wbi_mixin_key(cookie: str = "") -> str:
-    """Fetch and cache (30m) WBI mixin key from /x/web-interface/nav."""
+def _get_wbi_mixin_key_checked(cookie: str = ""):
+    """Fetch and cache (30m) WBI mixin key, returning (key, risk_resp_or_none)."""
     now = time.time()
     if _WBI_KEY_CACHE["key"] and (now - float(_WBI_KEY_CACHE["ts"])) < 1800:
-        return _WBI_KEY_CACHE["key"]
+        return _WBI_KEY_CACHE["key"], None
     try:
         d = api("https://api.bilibili.com/x/web-interface/nav", cookie=cookie, retries=1, timeout=12)
         if isinstance(d, dict):
+            if d.get("_risk_controlled") or d.get("code") == -352:
+                return "", d
             wbi_img = (d.get("data") or {}).get("wbi_img") or {}
             key = extract_wbi_key(wbi_img.get("img_url", ""), wbi_img.get("sub_url", ""))
             if key:
                 _WBI_KEY_CACHE["key"] = key
                 _WBI_KEY_CACHE["ts"] = now
-                return key
+                return key, None
     except Exception:
         pass
-    return ""
+    return "", None
+
+
+def get_wbi_mixin_key(cookie: str = "") -> str:
+    """Fetch and cache (30m) WBI mixin key from /x/web-interface/nav."""
+    key, _ = _get_wbi_mixin_key_checked(cookie)
+    return key
 
 
 def wbi_sign_params(params: dict, mixin_key: str, wts: int = None) -> str:
@@ -1307,7 +1327,9 @@ def wbi_sign_params(params: dict, mixin_key: str, wts: int = None) -> str:
 
 def wbi_api(base_url: str, params: dict, cookie: str = "", retries=2, timeout=25):
     """Call a WBI-protected Bilibili endpoint (falls back to unsigned query if mixin key unavailable)."""
-    key = get_wbi_mixin_key(cookie)
+    key, risk_resp = _get_wbi_mixin_key_checked(cookie)
+    if risk_resp is not None:
+        return risk_resp
     if key:
         qs = wbi_sign_params(params, key)
     else:
@@ -1448,58 +1470,94 @@ def _is_en_lan(lan: str) -> bool:
     return s.startswith("en") or s.startswith("ai-en")
 
 
-def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None):
-    """Fetch Bilibili subtitles: CC > AI, zh > en, with strict cid match check and WBI fallback."""
+def _emit_sub_warn(msg: str, warn_fn=None) -> None:
+    if warn_fn:
+        warn_fn(msg)
+    else:
+        print(msg, file=sys.stderr)
+
+
+def _pick_valid_subtitle(subs: list, marker: str, cookie: str, dur_val: float, allow_dur_check_for_ai: bool, warn_fn, attempt: int):
+    cc = [s for s in subs if not str(s.get("lan", "")).startswith("ai")]
+    ai = [s for s in subs if str(s.get("lan", "")).startswith("ai")]
+    for lang_pred in (_is_zh_lan, _is_en_lan):
+        for bucket, label in ((cc, "CC字幕"), (ai, "AI字幕")):
+            is_ai = label == "AI字幕"
+            for s in bucket:
+                lan = s.get("lan", "")
+                sub_url = s.get("subtitle_url") or ""
+                if not sub_url or not lang_pred(lan):
+                    continue
+                cid_in_url = marker in sub_url
+                can_dur_check = (dur_val > 0) and (allow_dur_check_for_ai or not is_ai)
+                if not cid_in_url and not can_dur_check:
+                    _emit_sub_warn("    [warn] 字幕 URL 与 cid 不符，丢弃重试（第 %d 次）" % (attempt + 1), warn_fn)
+                    continue
+                segs = fetch_subtitle_segments(sub_url, cookie)
+                if not cid_in_url and can_dur_check and segs:
+                    last_end = float(segs[-1][1] or 0.0)
+                    if last_end > dur_val + 15.0:
+                        _emit_sub_warn(
+                            "    [warn] 字幕时长(%.0fs)超出视频时长(%.0fs)，丢弃串台字幕（第 %d 次）" % (last_end, dur_val, attempt + 1),
+                            warn_fn,
+                        )
+                        continue
+                text = "".join(x[2] for x in segs)
+                if text:
+                    return text, label, lan, segs
+                jitter(0.4, 1.0)
+    return None
+
+
+def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.0):
+    """Fetch Bilibili subtitles: prioritize wbi/v2 with early stop on authoritative empty, fallback to player/v2."""
     if not cid:
         return "", "无字幕", "", []
     marker = str(cid)
+    dur_val = float(duration or 0.0)
     for attempt in range(3):
-        for use_wbi in (False, True):
-            if use_wbi:
-                d = wbi_api(
-                    "https://api.bilibili.com/x/player/wbi/v2",
-                    {"bvid": bvid, "cid": cid},
-                    cookie=cookie,
+        d_wbi = wbi_api(
+            "https://api.bilibili.com/x/player/wbi/v2",
+            {"bvid": bvid, "cid": cid},
+            cookie=cookie,
+        )
+        if isinstance(d_wbi, dict) and (d_wbi.get("_risk_controlled") or d_wbi.get("code") == -352):
+            _emit_sub_warn("    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）", warn_fn)
+            return "", "无字幕", "", []
+
+        wbi_ok = isinstance(d_wbi, dict) and d_wbi.get("code") == 0
+        if wbi_ok:
+            subs = ((d_wbi.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+            if subs:
+                picked = _pick_valid_subtitle(
+                    subs, marker, cookie, dur_val, allow_dur_check_for_ai=False, warn_fn=warn_fn, attempt=attempt
                 )
+                if picked is not None:
+                    return picked
             else:
-                d = api(
-                    "https://api.bilibili.com/x/player/v2?bvid=%s&cid=%s" % (bvid, cid),
-                    cookie,
-                )
-            if isinstance(d, dict) and (d.get("_risk_controlled") or d.get("code") == -352):
-                msg = "    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）"
-                if warn_fn:
-                    warn_fn(msg)
-                else:
-                    print(msg, file=sys.stderr)
+                if attempt >= 1:
+                    return "", "无字幕", "", []
+                jitter(0.3, 0.7)
+                continue
+        else:
+            d_v2 = api(
+                "https://api.bilibili.com/x/player/v2?bvid=%s&cid=%s" % (bvid, cid),
+                cookie,
+            )
+            if isinstance(d_v2, dict) and (d_v2.get("_risk_controlled") or d_v2.get("code") == -352):
+                _emit_sub_warn("    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）", warn_fn)
                 return "", "无字幕", "", []
-            if not isinstance(d, dict) or d.get("code") != 0:
-                continue
-            subs = ((d.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
-            if not subs:
-                continue
-            cc = [s for s in subs if not str(s.get("lan", "")).startswith("ai")]
-            ai = [s for s in subs if str(s.get("lan", "")).startswith("ai")]
-            for lang_pred in (_is_zh_lan, _is_en_lan):
-                for bucket, label in ((cc, "CC字幕"), (ai, "AI字幕")):
-                    for s in bucket:
-                        lan = s.get("lan", "")
-                        sub_url = s.get("subtitle_url") or ""
-                        if not sub_url or not lang_pred(lan):
-                            continue
-                        if marker not in sub_url:
-                            msg = "    [warn] 字幕 URL 与 cid 不符，丢弃重试（第 %d 次）" % (attempt + 1)
-                            if warn_fn:
-                                warn_fn(msg)
-                            else:
-                                print(msg, file=sys.stderr)
-                            continue
-                        segs = fetch_subtitle_segments(sub_url, cookie)
-                        text = "".join(x[2] for x in segs)
-                        if text:
-                            return text, label, lan, segs
-                        jitter(0.4, 1.0)
-        jitter(1.0, 2.0)
+            if isinstance(d_v2, dict) and d_v2.get("code") == 0:
+                subs_v2 = ((d_v2.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
+                if subs_v2:
+                    picked = _pick_valid_subtitle(
+                        subs_v2, marker, cookie, dur_val, allow_dur_check_for_ai=True, warn_fn=warn_fn, attempt=attempt
+                    )
+                    if picked is not None:
+                        return picked
+
+        if attempt < 2:
+            jitter(1.0, 2.0)
     return "", "无字幕", "", []
 
 

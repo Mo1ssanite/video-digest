@@ -35,7 +35,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bili_common as bc
 import douyin_common as dc
 
-DEFAULT_OUT = Path(os.environ.get("VIDEO_DIGEST_OUT") or "./video-digest-out")
+DEFAULT_OUT = bc.default_out_root()
 
 _COOKIE = None
 _LOG_TO_STDERR = False
@@ -2782,7 +2782,7 @@ def drill_range(
 def main():
     ap = argparse.ArgumentParser(description="视频关键帧提取（分块变化检测 + 稳态选点 + 自动横竖屏联系表）")
     ap.add_argument("source", help="视频文件路径、URL 或已归档目录（配合 --find / --range）")
-    ap.add_argument("-o", "--out", default=str(DEFAULT_OUT), help="输出根目录")
+    ap.add_argument("-o", "--out", default=None, help="输出根目录（默认 ./video-digest-out；在技能目录内执行时自动落至 ~/video-digest-out）")
     ap.add_argument("--max-frames", type=int, default=None, help="最大关键帧预算（默认按片长自适应：短片 8~18、1-20m 40~60、长片 54~90）")
     ap.add_argument("--min-gap", type=float, default=None, help="最小帧间隔秒数（默认按片长自适应：长片 8s、短片 1.5~3s）")
     ap.add_argument("--pct", type=float, default=90.0)
@@ -2810,8 +2810,9 @@ def main():
             raise RuntimeError("--at、--find 与 --range 不能同时使用，请择一运行")
 
         src = bc.extract_source(a.source)
+        out_root = Path(a.out) if a.out else bc.default_out_root()
         if a.find is not None:
-            res = find_and_grab(src, Path(a.out), a.find, pad=a.pad, crop_spec=a.crop, gap=a.gap)
+            res = find_and_grab(src, out_root, a.find, pad=a.pad, crop_spec=a.crop, gap=a.gap)
             if a.json:
                 print(json.dumps(res, ensure_ascii=False))
             else:
@@ -2824,7 +2825,7 @@ def main():
         if a.time_range is not None:
             res = drill_range(
                 src,
-                Path(a.out),
+                out_root,
                 a.time_range,
                 max_frames=a.max_frames,
                 min_gap=a.min_gap,
@@ -2848,7 +2849,7 @@ def main():
                 ts = parse_timestamps(a.at)
             except ValueError as e:
                 raise RuntimeError(str(e))
-            res = grab_at(src, Path(a.out), ts, gap=a.gap, pad=a.pad, crop_spec=a.crop)
+            res = grab_at(src, out_root, ts, gap=a.gap, pad=a.pad, crop_spec=a.crop)
             if a.json:
                 print(json.dumps({
                     "ok": True,
@@ -2866,7 +2867,7 @@ def main():
         strip_mode = "off" if a.no_subtitle_strip else a.subtitle_strip
         info = process(
             src,
-            Path(a.out),
+            out_root,
             max_frames=a.max_frames,
             min_gap=a.min_gap,
             pct=a.pct,
@@ -2878,7 +2879,7 @@ def main():
             subtitle_strip=strip_mode,
         )
         if a.json:
-            outdir = Path(a.out) / info["name"]
+            outdir = out_root / info["name"]
             rep_frames = bc.normalize_frames(info.get("frames"), representative_only=True)
             payload = {
                 "ok": True,

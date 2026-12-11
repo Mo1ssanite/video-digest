@@ -32,9 +32,9 @@ description: >-
 
 ## 2. Agent 标准工作流
 
-> **首次自检**：可先运行 `python scripts/video_digest.py --doctor --json` 检查环境与凭证；缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
+> **首次自检**：可先运行 `python scripts/video_digest.py --doctor --json`（macOS/Linux 若无 `python` 请用 `python3`）检查环境与凭证；缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
 
-1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`、App 整段分享口令、抖音视频与免 `ffmpeg` 图文、本地文件；`-o` 或 `VIDEO_DIGEST_OUT` 指定输出目录，默认 `./video-digest-out`）：
+1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`、App 整段分享口令、抖音视频与免 `ffmpeg` 图文、本地文件；建议用 `-o` 指定当前工作区，在技能目录内未传 `-o` 时自动改落 `~/video-digest-out`）：
    ```bash
    python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx" --json      # 分集加 ?p=N
    python scripts/video_digest.py "https://v.douyin.com/Example123/" --json           # 或整段分享口令
