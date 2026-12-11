@@ -34,6 +34,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bili_common as bc
 import douyin_common as dc
+import media_source as ms
 
 DEFAULT_OUT = bc.default_out_root()
 
@@ -1456,262 +1457,82 @@ def process(
     max_strip_sheets=3,
 ):
     tmpdir = None
-    bili = None
-    dy = None
-    url_stream = None
-    name = None
     outroot = Path(outroot)
+    ops = sys.modules[__name__]
 
     try:
-        if dc.is_douyin(src):
-            log("[1/4] 抖音：获取作品元数据...")
-            dy = douyin_prepare(src, pre_item=douyin_item)
-            name = name_override or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
-            if dy.get("media_kind") == "images":
-                meta = {
-                    "width": int(dy.get("width") or 0),
-                    "height": int(dy.get("height") or 0),
-                    "fps": 0.0,
-                    "duration": 0.0,
-                }
-                log(f"      {dy['title']}（图文 {len(dy.get('images') or [])} 张）")
-                if not force and bc.frames_done(outroot / name):
-                    log(f"      [跳过] 已有图文画面: {outroot / name}（--force 重跑）")
-                    prev_frames, prev_sheets, prev_layout = [], [], {}
-                    prev_meta = outroot / name / "meta.json"
-                    if prev_meta.exists():
-                        try:
-                            j = json.loads(prev_meta.read_text(encoding="utf-8"))
-                            prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
-                            prev_sheets = j.get("contact_sheets") or []
-                            prev_layout = j.get("sheet_layout") or {}
-                        except Exception as e:
-                            log(f"      跳过时读旧 meta 失败: {e}")
-                    return {
-                        "meta": meta, "name": name, "points": [],
-                        "frames": prev_frames, "contact_sheets": prev_sheets,
-                        "sheet_layout": prev_layout, "subtitle_strips": [],
-                        "hard_sub_detection": None, "media_kind": "images",
-                        "video_kind": "图文笔记", "skipped": True,
-                    }
-                if dry:
-                    log("[2/4] --dry，不下载图片")
-                    return {
-                        "meta": meta, "points": [], "frames": [], "name": name,
-                        "sheet_layout": {}, "media_kind": "images", "video_kind": "图文笔记",
-                    }
-                outdir = outroot / name
-                log(f"[2/4] 下载高清原图（共 {len(dy.get('images') or [])} 张，无需 ffmpeg）...")
-                t0 = time.time()
-                frames = dc.download_douyin_images(dy.get("images") or [], outdir / "frames")
-                sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", label_mode="index")
-                if sheets:
-                    orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
-                    log(f"      联系表 {len(sheets)} 张（{sheet_meta.get('cols')}×{sheet_meta.get('rows')} {orient}，按序号）")
-                info = {
-                    "source": str(src),
-                    "name": name,
-                    "media_kind": "images",
-                    "probe": meta,
-                    "douyin": {
-                        "aweme_id": dy["aweme_id"],
-                        "title": dy["title"],
-                        "author": dy.get("author") or "",
-                        "media_kind": "images",
-                        "image_count": len(frames),
-                    },
-                    "video_kind": "图文笔记",
-                    "avg_change_area": 0.0,
-                    "params": {},
-                    "points": [],
-                    "contact_sheets": sheets,
-                    "sheet_layout": sheet_meta,
-                    "subtitle_strips": [],
-                    "hard_sub_detection": None,
-                    "frames": [{"t": t, "file": f, "representative": True} for t, f in frames],
-                }
-                outdir.mkdir(parents=True, exist_ok=True)
-                bc.atomic_write(outdir / "meta.json", json.dumps(info, ensure_ascii=False, indent=2))
-                log(f"      完成: {len(frames)} 张原图（用时 {time.time() - t0:.1f}s）→ {outdir}")
-                return info
+        media = ms.resolve_media(
+            src,
+            ops,
+            name_override=name_override,
+            bili_view=bili_view,
+            douyin_item=douyin_item,
+            url_meta=url_meta,
+        )
+        name = media.name
 
-            bc.require_ffmpeg(need_ffprobe=True)
-            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0)
-            meta = {
-                "width": dy["width"], "height": dy["height"],
-                "fps": 0.0, "duration": round(real_dur, 3),
+        if media.media_kind == "images":
+            meta = {"width": media.width, "height": media.height, "fps": 0.0, "duration": 0.0}
+            dy = media.raw
+            log(f"      {dy['title']}（图文 {len(media.images)} 张）")
+            if not force and bc.frames_done(outroot / name):
+                return ms.load_cached_frames_result(outroot / name, media, log_fn=log)
+            if dry:
+                log("[2/4] --dry，不下载图片")
+                return {
+                    "meta": meta, "points": [], "frames": [], "name": name,
+                    "sheet_layout": {}, "media_kind": "images", "video_kind": "图文笔记",
+                }
+            outdir = outroot / name
+            log(f"[2/4] 下载高清原图（共 {len(media.images)} 张，无需 ffmpeg）...")
+            t0 = time.time()
+            frames = dc.download_douyin_images(media.images, outdir / "frames")
+            sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", label_mode="index")
+            if sheets:
+                orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
+                log(f"      联系表 {len(sheets)} 张（{sheet_meta.get('cols')}×{sheet_meta.get('rows')} {orient}，按序号）")
+            dy_img_meta = dict(media.meta_summary or {})
+            dy_img_meta["image_count"] = len(frames)
+            info = {
+                "source": str(src),
+                "name": name,
+                "media_kind": "images",
+                "probe": meta,
+                "douyin": dy_img_meta,
+                "video_kind": "图文笔记",
+                "avg_change_area": 0.0,
+                "params": {},
+                "points": [],
+                "contact_sheets": sheets,
+                "sheet_layout": sheet_meta,
+                "subtitle_strips": [],
+                "hard_sub_detection": None,
+                "frames": [{"t": t, "file": f, "representative": True} for t, f in frames],
             }
-            log(f"      {dy['title']}")
-            log(f"      探路 {dy['low_q']} / 取帧 {dy['high_q']} {dy.get('codec') or ''}".rstrip())
-            if not force and bc.frames_done(outroot / name):
-                log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
-                prev_frames, prev_sheets, prev_layout = [], [], {}
-                prev_strips, prev_det = [], None
-                prev_meta = outroot / name / "meta.json"
-                if prev_meta.exists():
-                    try:
-                        j = json.loads(prev_meta.read_text(encoding="utf-8"))
-                        prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
-                        prev_sheets = j.get("contact_sheets") or []
-                        prev_layout = j.get("sheet_layout") or {}
-                        prev_strips = j.get("subtitle_strips") or []
-                        prev_det = j.get("hard_sub_detection")
-                    except Exception as e:
-                        log(f"      跳过时读旧 meta 失败: {e}")
-                return {
-                    "meta": meta, "name": name, "points": [],
-                    "frames": prev_frames, "contact_sheets": prev_sheets,
-                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
-                    "hard_sub_detection": prev_det, "media_kind": "video", "skipped": True,
-                }
-            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_"))
-            dy_timeout = effective_probe_timeout(real_dur)
-            if dy.get("prefer_single_high") and not dry:
-                log(f"      探路+取帧合并直拉（{dy['high_q']}，免逐帧 seek）...")
-                t0 = time.time()
-                probe_file = douyin_download_probe(dy.get("high_urls") or dy["high_url"], tmpdir / "probe.mp4", timeout=dy_timeout)
-                size_mb = probe_file.stat().st_size / 1024 / 1024
-                log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
-            else:
-                log(f"      下探路流（{dy['low_q']} 整段）...")
-                t0 = time.time()
-                probe_file = douyin_download_probe(dy.get("low_urls") or dy["low_url"], tmpdir / "probe.mp4", timeout=dy_timeout)
-                size_mb = probe_file.stat().st_size / 1024 / 1024
-                log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+            outdir.mkdir(parents=True, exist_ok=True)
+            bc.atomic_write(outdir / "meta.json", json.dumps(info, ensure_ascii=False, indent=2))
+            log(f"      完成: {len(frames)} 张原图（用时 {time.time() - t0:.1f}s）→ {outdir}")
+            return info
 
-        elif is_bili(src):
-            bc.require_ffmpeg(need_ffprobe=True)
-            log("[1/4] B站：取元数据与流地址...")
-            bili = bili_prepare(src, view=bili_view)
-            name = name_override or bc.out_name(bili["bvid"], bili["title"], page=bili["page"])
-            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
-            meta = {
-                "width": bili["width"], "height": bili["height"],
-                "fps": 0.0, "duration": round(real_dur, 3),
-            }
-            page_note = f" [P{bili['page']}/{bili['total_pages']}]" if bili.get("total_pages", 1) > 1 else ""
-            log(f"      {bili['title']}{page_note}")
-            log(f"      探路 {bili['low_q']} / 取帧 {bili['high_q']} {bili['codec']}")
-            if bili.get("duration_stream"):
-                log(f"      真实时长 {bili['duration_stream']:.2f}s（API 报 {bili['duration_api']:.0f}s）")
-            if not force and bc.frames_done(outroot / name):
-                log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
-                prev_frames, prev_sheets, prev_layout = [], [], {}
-                prev_strips, prev_det = [], None
-                prev_meta = outroot / name / "meta.json"
-                if prev_meta.exists():
-                    try:
-                        j = json.loads(prev_meta.read_text(encoding="utf-8"))
-                        prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
-                        prev_sheets = j.get("contact_sheets") or []
-                        prev_layout = j.get("sheet_layout") or {}
-                        prev_strips = j.get("subtitle_strips") or []
-                        prev_det = j.get("hard_sub_detection")
-                    except Exception as e:
-                        log(f"      跳过时读旧 meta 失败: {e}")
-                return {
-                    "meta": meta, "name": name, "points": [],
-                    "frames": prev_frames, "contact_sheets": prev_sheets,
-                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
-                    "hard_sub_detection": prev_det, "skipped": True,
-                }
-            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
-            bili_timeout = effective_probe_timeout(real_dur)
-            if bili.get("prefer_single_high") and not dry:
-                log(f"      探路+取帧合并直拉（{bili['high_q']}，免逐帧 seek）...")
-                t0 = time.time()
-                probe_file = bili_download_probe(bili.get("high_urls") or bili["high_url"], tmpdir / "probe.m4s", timeout=bili_timeout)
-                size_mb = probe_file.stat().st_size / 1024 / 1024
-                log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
-            else:
-                log(f"      下探路流（{bili['low_q']} 整段）...")
-                t0 = time.time()
-                probe_file = bili_download_probe(bili.get("low_urls") or bili["low_url"], tmpdir / "probe.m4s", timeout=bili_timeout)
-                size_mb = probe_file.stat().st_size / 1024 / 1024
-                log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
+        if media.kind in ("bilibili", "douyin"):
+            title = media.raw.get("title") or name
+            log(f"      {title}{media.header_note}")
+            if media.low_q or media.high_q:
+                log(f"      探路 {media.low_q} / 取帧 {media.high_q} {media.codec}".rstrip())
+            if media.kind == "bilibili" and media.duration:
+                log(f"      真实时长 {media.duration:.2f}s（API 报 {media.duration_api:.0f}s）")
 
-        elif is_url(src):
-            bc.require_ffmpeg(need_ffprobe=True)
-            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_"))
-            raw_url_meta = url_meta if isinstance(url_meta, dict) else ({} if name_override else ytdlp_meta(src))
-            name = name_override or url_folder_name(src, raw_url_meta)
+        if media.kind != "local":
             if not force and bc.frames_done(outroot / name):
-                log(f"      [跳过] 已有画面帧: {outroot / name}（--force 重跑）")
-                prev_frames, prev_sheets, prev_layout = [], [], {}
-                prev_strips, prev_det = [], None
-                prev_meta = outroot / name / "meta.json"
-                if prev_meta.exists():
-                    try:
-                        j = json.loads(prev_meta.read_text(encoding="utf-8"))
-                        prev_frames = bc.normalize_frames(j.get("frames"), representative_only=True)
-                        prev_sheets = j.get("contact_sheets") or []
-                        prev_layout = j.get("sheet_layout") or {}
-                        prev_strips = j.get("subtitle_strips") or []
-                        prev_det = j.get("hard_sub_detection")
-                        meta = j.get("probe") or {"duration": raw_url_meta.get("duration") or 0}
-                    except Exception:
-                        meta = {"duration": raw_url_meta.get("duration") or 0}
-                else:
-                    meta = {"duration": raw_url_meta.get("duration") or 0}
-                return {
-                    "meta": meta, "name": name, "points": [],
-                    "frames": prev_frames, "contact_sheets": prev_sheets,
-                    "sheet_layout": prev_layout, "subtitle_strips": prev_strips,
-                    "hard_sub_detection": prev_det, "skipped": True,
-                }
-            url_stream = ytdlp_pick_streams(raw_url_meta)
-            probe_file = None
-            if url_stream:
-                url_dur = float(url_stream.get("duration") or raw_url_meta.get("duration") or 0.0)
-                url_timeout = effective_probe_timeout(url_dur)
-                ext_tag = (url_stream.get("high_ext") if (url_stream.get("prefer_single_high") and not dry) else url_stream.get("low_ext")) or "mkv"
-                try:
-                    if url_stream.get("prefer_single_high") and not dry:
-                        log(f"[1/4] 外链：探路+取帧合并直拉（{url_stream['high_q']}，免逐帧 seek）...")
-                        t0 = time.time()
-                        probe_file = ytdlp_download_probe(
-                            url_stream["high_url"],
-                            tmpdir / f"probe.{ext_tag}",
-                            headers=url_stream.get("high_headers") or "",
-                            timeout=url_timeout,
-                        )
-                        size_mb = probe_file.stat().st_size / 1024 / 1024
-                        log(f"      直拉流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
-                    else:
-                        log(f"[1/4] 外链：下探路流（{url_stream['low_q']} 整段）...")
-                        t0 = time.time()
-                        probe_file = ytdlp_download_probe(
-                            url_stream["low_url"],
-                            tmpdir / f"probe.{ext_tag}",
-                            headers=url_stream.get("low_headers") or "",
-                            timeout=url_timeout,
-                        )
-                        size_mb = probe_file.stat().st_size / 1024 / 1024
-                        log(f"      探路流 {size_mb:.1f}MB，用时 {time.time() - t0:.1f}s")
-                except Exception as e:
-                    log(f"      [回退] 外链直链探路失败（{e}），改用 yt-dlp 下载探路...")
-                    url_stream = None
-                    probe_file = None
-            if probe_file is None:
-                log("[1/4] 下载探路流（最低清晰度）...")
-                probe_file = fetch_url(src, tmpdir, "low")
-            meta = probe(probe_file)
-            if not meta or not meta.get("duration"):
-                raise RuntimeError(f"读不出视频元数据: {probe_file}")
-        else:
-            bc.require_ffmpeg(need_ffprobe=True)
-            probe_file = Path(src)
-            if not probe_file.exists():
-                raise RuntimeError(f"文件不存在: {src}")
-            name = name_override or bc.out_name("", probe_file.stem)
-            meta = probe(probe_file)
-            if not meta or not meta.get("duration"):
-                raise RuntimeError(f"读不出视频元数据: {probe_file}")
+                return ms.load_cached_frames_result(outroot / name, media, log_fn=log)
+            tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_" if media.kind == "douyin" else "vsf_"))
 
-        if bili:
+        probe_file, meta = ms.acquire_probe_file(media, tmpdir, ops, dry=dry)
+
+        if media.kind == "bilibili":
             log(f"[2/4] 元数据: {meta['duration']}s")
-        elif dy:
-            log(f"[2/4] 元数据: {dy['width']}x{dy['height']} {meta['duration']}s")
+        elif media.kind == "douyin":
+            log(f"[2/4] 元数据: {media.width}x{media.height} {meta['duration']}s")
         else:
             log(f"[2/4] 元数据: {meta.get('width')}x{meta.get('height')} {meta.get('fps')}fps {meta['duration']}s")
 
@@ -1749,20 +1570,13 @@ def process(
             " ..." if len(points) > 12 else "",
         ))
 
-        if bili:
-            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
-        elif dy:
-            real_dur = float(dy.get("duration_stream") or dy.get("duration") or meta.get("duration") or 0)
-        elif url_stream:
-            real_dur = float(url_stream.get("duration") or meta.get("duration") or 0)
-        else:
-            real_dur = float(meta.get("duration") or 0)
+        real_dur = float(media.duration or meta.get("duration") or 0)
         if real_dur > 0.2:
             limit = real_dur - 0.15
             clamped = sorted(set(round(min(t, limit), 2) for t in points if t <= real_dur))
             if len(clamped) != len(points):
-                if bili:
-                    log(f"      按流时长 {real_dur:.2f}s 校正（API 报 {bili.get('duration_api', 0):.0f}s），"
+                if media.kind == "bilibili":
+                    log(f"      按流时长 {real_dur:.2f}s 校正（API 报 {media.duration_api:.0f}s），"
                         f"去掉 {len(points) - len(clamped)} 个超界点")
                 else:
                     log(f"      按视频时长 {real_dur:.2f}s 校正，去掉 {len(points) - len(clamped)} 个超界点")
@@ -1773,70 +1587,12 @@ def process(
             return {"meta": meta, "points": points, "frames": [], "name": name, "sheet_layout": {}}
 
         outdir = outroot / name
-        if bili:
-            if bili.get("prefer_single_high") or bili.get("same_stream"):
-                log(f"[4/4] 直接从本地已拉取的高清流截帧（{bili['high_q']}，零额外流量）...")
-                t0 = time.time()
-                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
-            else:
-                log(f"[4/4] 按需取帧（对着 {bili['high_q']} 流逐个 seek，不下载整段）...")
-                t0 = time.time()
-                frames = grab_frames(
-                    points, outdir / "frames",
-                    stream_url=bili["high_url"],
-                    backup_urls=bili.get("high_urls"),
-                    headers=bc.ff_headers(_cookie()),
-                    gap=gap,
-                    reuse_existing=not force,
-                )
-            log(f"      用时 {time.time() - t0:.1f}s")
-        elif dy:
-            if dy.get("same_stream") or dy.get("prefer_single_high"):
-                log(f"[4/4] 直接从本地已拉取的高清流截帧（{dy['high_q']}，零额外流量）...")
-                t0 = time.time()
-                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
-            else:
-                log(f"[4/4] 按需取帧（对着 {dy['high_q']} 流逐个 seek，不下载整段）...")
-                t0 = time.time()
-                frames = grab_frames(
-                    points, outdir / "frames",
-                    stream_url=dy["high_url"],
-                    backup_urls=dy.get("high_urls"),
-                    headers=dc.ff_headers(),
-                    gap=gap,
-                    reuse_existing=not force,
-                )
-            log(f"      用时 {time.time() - t0:.1f}s")
-        elif url_stream:
-            if url_stream.get("prefer_single_high") or url_stream.get("same_stream"):
-                log(f"[4/4] 直接从本地已拉取的高清流截帧（{url_stream['high_q']}，零额外流量）...")
-                t0 = time.time()
-                frames = grab_frames(points, outdir / "frames", src_path=probe_file)
-            else:
-                log(f"[4/4] 按需取帧（对着 {url_stream['high_q']} 外链直链逐个 seek，不下载整段）...")
-                t0 = time.time()
-                frames = grab_frames(
-                    points,
-                    outdir / "frames",
-                    stream_url=url_stream["high_url"],
-                    headers=url_stream.get("high_headers") or "",
-                    gap=gap,
-                    reuse_existing=not force,
-                )
-                if not frames and points:
-                    log("      [回退] 外链远程 Range 取帧失败，改为 yt-dlp 下载高清流本地截帧...")
-                    full_file = fetch_url(src, tmpdir, "high")
-                    frames = grab_frames(points, outdir / "frames", src_path=full_file, reuse_existing=not force)
-            log(f"      用时 {time.time() - t0:.1f}s")
-        else:
-            if is_url(src):
-                log("[4/4] 下载高清流用于取帧...")
-                full_file = fetch_url(src, tmpdir, "high")
-            else:
-                full_file = probe_file
-            t0 = time.time()
-            frames = grab_frames(points, outdir / "frames", src_path=full_file)
-            log(f"      用时 {time.time() - t0:.1f}s")
+        t0 = time.time()
+        frames = ms.grab_media_frames(
+            media, points, outdir / "frames", probe_file, tmpdir, ops,
+            gap=gap, reuse_existing=not force,
+        )
+        log(f"      用时 {time.time() - t0:.1f}s")
 
         frames, skipped = dedupe_frames(frames, threshold=dedupe_thr, max_keep=eff_max)
         sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets")
@@ -1875,19 +1631,9 @@ def process(
             "name": name,
             "media_kind": "video",
             "probe": meta,
-            "bili": {
-                k: bili[k]
-                for k in ("bvid", "page", "part", "total_pages", "cid", "title", "low_q", "high_q", "codec", "prefer_single_high")
-                if k in bili
-            } if bili else None,
-            "douyin": {
-                k: dy[k]
-                for k in ("aweme_id", "title", "author", "media_kind", "low_q", "high_q", "codec", "same_stream")
-            } if dy else None,
-            "url_stream": {
-                k: url_stream[k]
-                for k in ("low_q", "high_q", "width", "height", "prefer_single_high", "same_stream")
-            } if url_stream else None,
+            "bili": media.meta_summary if media.meta_field == "bili" else None,
+            "douyin": media.meta_summary if media.meta_field == "douyin" else None,
+            "url_stream": media.meta_summary if media.meta_field == "url_stream" else None,
             "video_kind": kind,
             "avg_change_area": round(avg_area, 3),
             "params": {
@@ -2072,43 +1818,19 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
 
     tmpdir = None
     outroot = Path(outroot)
+    ops = sys.modules[__name__]
     try:
-        bili = None
-        dy = None
-        url_stream = None
-        src_path = None
-        if is_bili(src):
-            log("[1/2] B站：取元数据与流地址（跳过探路流）...")
-            bili = bili_prepare(src, view=bili_view)
-            name = name_override or bc.out_name(bili["bvid"], bili["title"], page=bili.get("page", 1))
-            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0)
-        elif dc.is_douyin(src):
-            log("[1/2] 抖音：取元数据与流地址（跳过探路流）...")
-            dy = douyin_prepare(src)
-            if dy.get("media_kind") == "images":
-                raise RuntimeError("该抖音链接为图文作品，无需按时间点补抽视频帧")
-            name = name_override or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
-            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0)
-        elif is_url(src):
+        media = ms.resolve_media(src, ops, name_override=name_override, bili_view=bili_view, for_spot=True)
+        if media.media_kind == "images":
+            raise RuntimeError("该抖音链接为图文作品，无需按时间点补抽视频帧")
+        name = media.name
+        if media.kind == "url":
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_at_"))
-            url_meta = ytdlp_meta(src)
-            name = name_override or url_folder_name(src, url_meta)
-            url_stream = ytdlp_pick_streams(url_meta)
-            if url_stream:
-                log(f"[1/2] 外链：解析高画质直链（{url_stream['high_q']}，跳过整片下载）...")
-                real_dur = float(url_stream.get("duration") or url_meta.get("duration") or 0)
+            if media.high_urls:
+                log(f"[1/2] 外链：解析高画质直链（{media.high_q}，跳过整片下载）...")
             else:
-                log("[1/2] 下载高清流用于定点抽帧...")
-                src_path = fetch_url(src, tmpdir, "high")
-                meta = probe(src_path) or {}
-                real_dur = float(meta.get("duration") or url_meta.get("duration") or 0)
-        else:
-            src_path = Path(src)
-            if not src_path.exists():
-                raise RuntimeError(f"文件不存在: {src}")
-            name = name_override or bc.out_name("", src_path.stem)
-            meta = probe(src_path) or {}
-            real_dur = float(meta.get("duration") or 0)
+                ms.ensure_local_high_if_needed(media, tmpdir, ops)
+        real_dur = float(media.duration or 0.0)
 
         if real_dur > 0.2:
             valid_raw = [t for t in points if t <= real_dur]
@@ -2119,35 +1841,10 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
 
         outdir = outroot / name
         log(f"[2/2] 按需定点抽帧（{len(points)} 个时刻: {', '.join(f'{t:.2f}s' for t in points)}）...")
-        if bili:
-            frames = grab_frames(
-                points, outdir / "frames",
-                stream_url=bili["high_url"],
-                backup_urls=bili.get("high_urls"),
-                headers=bc.ff_headers(_cookie()),
-                gap=gap,
-            )
-        elif dy:
-            frames = grab_frames(
-                points, outdir / "frames",
-                stream_url=dy["high_url"],
-                backup_urls=dy.get("high_urls"),
-                headers=dc.ff_headers(),
-                gap=gap,
-            )
-        elif url_stream:
-            frames = grab_frames(
-                points, outdir / "frames",
-                stream_url=url_stream["high_url"],
-                headers=url_stream.get("high_headers") or "",
-                gap=gap,
-            )
-            if not frames and points:
-                log("      [回退] 外链定点 Range 取帧失败，改为 yt-dlp 下载高清流本地截帧...")
-                src_path = fetch_url(src, tmpdir, "high")
-                frames = grab_frames(points, outdir / "frames", src_path=src_path)
-        else:
-            frames = grab_frames(points, outdir / "frames", src_path=src_path)
+        frames = ms.grab_media_frames(
+            media, points, outdir / "frames", media.local_path, tmpdir, ops,
+            gap=gap, reuse_existing=True, verbose=False,
+        )
 
         frame_items = []
         crops = []
@@ -2562,58 +2259,22 @@ def drill_range(
         origin_src = bc.extract_source(raw_src)
 
     tmpdir = None
-    bili = None
-    dy = None
-    local_path = None
-    low_headers = ""
-    low_urls = []
-    high_urls = []
-    high_headers = ""
-
+    ops = sys.modules[__name__]
     try:
-        if is_bili(origin_src):
-            bili = bili_prepare(origin_src)
-            name = (archive_dir.name if archive_dir else None) or bc.out_name(
-                bili["bvid"], bili["title"], page=bili.get("page", 1)
-            )
-            real_dur = float(bili.get("duration_stream") or bili.get("duration") or 0.0)
-            low_urls = bili.get("low_urls") or [bili["low_url"]]
-            low_headers = bc.ff_headers(_cookie())
-            high_urls = bili.get("high_urls") or [bili["high_url"]]
-            high_headers = low_headers
-        elif dc.is_douyin(origin_src):
-            dy = douyin_prepare(origin_src)
-            if dy.get("media_kind") == "images":
-                raise RuntimeError("该抖音链接为图文作品，无需按时间区间下钻")
-            name = (archive_dir.name if archive_dir else None) or bc.out_name(f"dy_{dy['aweme_id']}", dy["title"])
-            real_dur = float(dy.get("duration_stream") or dy.get("duration") or 0.0)
-            low_urls = dy.get("low_urls") or [dy["low_url"]]
-            low_headers = dc.ff_headers()
-            high_urls = dy.get("high_urls") or [dy["high_url"]]
-            high_headers = low_headers
-        elif is_url(origin_src):
+        media = ms.resolve_media(
+            origin_src,
+            ops,
+            name_override=archive_dir.name if archive_dir else None,
+            for_range=True,
+        )
+        if media.media_kind == "images":
+            raise RuntimeError("该抖音链接为图文作品，无需按时间区间下钻")
+        name = media.name
+        if media.kind == "url":
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_rng_"))
-            url_meta = ytdlp_meta(origin_src)
-            name = (archive_dir.name if archive_dir else None) or url_folder_name(origin_src, url_meta)
-            url_stream = ytdlp_pick_streams(url_meta)
-            if url_stream:
-                real_dur = float(url_stream.get("duration") or url_meta.get("duration") or 0.0)
-                low_urls = [url_stream["low_url"]]
-                low_headers = url_stream.get("low_headers") or ""
-                high_urls = [url_stream["high_url"]]
-                high_headers = url_stream.get("high_headers") or ""
-            else:
-                local_path = fetch_url(origin_src, tmpdir, "high")
-                pm = probe(local_path) or {}
-                real_dur = float(pm.get("duration") or url_meta.get("duration") or 0.0)
-        else:
-            lp = Path(origin_src)
-            if not lp.exists():
-                raise RuntimeError(f"视频源不存在或无法回查原链: {origin_src}")
-            local_path = lp
-            name = (archive_dir.name if archive_dir else None) or bc.out_name("", lp.stem)
-            pm = probe(lp) or {}
-            real_dur = float(pm.get("duration") or 0.0)
+            if not media.low_urls:
+                ms.ensure_local_high_if_needed(media, tmpdir, ops)
+        real_dur = float(media.duration or 0.0)
 
         outdir = archive_dir or (outroot / name)
         if not existing and (outdir / "frames").is_dir():
@@ -2630,28 +2291,29 @@ def drill_range(
         times = np.array([], dtype=np.float32)
         areas = np.array([], dtype=np.float32)
 
-        if low_urls:
-            for cand_u in low_urls:
+        if media.low_urls:
+            for cand_u in media.low_urls:
                 scores, times, areas = scan_scores(
                     cand_u,
                     fps=eff_fps,
                     start_sec=start_s,
                     end_sec=end_s,
-                    headers=low_headers,
+                    headers=media.low_headers,
                 )
                 if len(scores) > 0:
                     break
             if len(scores) == 0:
-                if is_url(origin_src) and not local_path:
+                if media.kind == "url" and not media.local_path:
                     log(f"      [回退] 外链远程区间扫描失败，改用 yt-dlp 下载高清流扫描（{start_s:.1f}s-{end_s:.1f}s）...")
-                    local_path = fetch_url(origin_src, tmpdir, "high")
-                    low_urls, high_urls = [], []
-                    scores, times, areas = scan_scores(local_path, fps=eff_fps, start_sec=start_s, end_sec=end_s)
+                    media.low_urls = []
+                    media.high_urls = []
+                    ms.ensure_local_high_if_needed(media, tmpdir, ops)
+                    scores, times, areas = scan_scores(media.local_path, fps=eff_fps, start_sec=start_s, end_sec=end_s)
                 if len(scores) == 0:
                     raise RuntimeError(f"远程区间扫描失败（{start_s:.1f}s-{end_s:.1f}s），请稍后重试")
         else:
             scores, times, areas = scan_scores(
-                local_path,
+                media.local_path,
                 fps=eff_fps,
                 start_sec=start_s,
                 end_sec=end_s,
@@ -2707,33 +2369,17 @@ def drill_range(
         grabbed_files = []
         if missing_points:
             log(f"[--range] 复用 {len(reused_files)} 帧，补抽 {len(missing_points)} 个缺失时刻...")
-            if high_urls:
-                new_got = grab_frames(
-                    missing_points,
-                    outdir / "frames",
-                    stream_url=high_urls[0],
-                    backup_urls=high_urls[1:],
-                    headers=high_headers,
-                    gap=gap,
-                    reuse_existing=True,
-                )
-                if not new_got and is_url(origin_src):
-                    log("      [回退] 外链区间远程取帧失败，改为 yt-dlp 下载高清流本地截帧...")
-                    if not local_path:
-                        local_path = fetch_url(origin_src, tmpdir, "high")
-                    new_got = grab_frames(
-                        missing_points,
-                        outdir / "frames",
-                        src_path=local_path,
-                        reuse_existing=True,
-                    )
-            else:
-                new_got = grab_frames(
-                    missing_points,
-                    outdir / "frames",
-                    src_path=local_path,
-                    reuse_existing=True,
-                )
+            new_got = ms.grab_media_frames(
+                media,
+                missing_points,
+                outdir / "frames",
+                media.local_path,
+                tmpdir,
+                ops,
+                gap=gap,
+                reuse_existing=True,
+                verbose=False,
+            )
             grabbed_files = [fp for _, fp in new_got]
             selected_frames.extend(new_got)
         else:
