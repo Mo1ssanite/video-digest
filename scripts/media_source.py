@@ -160,7 +160,11 @@ def resolve_media(
             if isinstance(direct, dict):
                 final_url = direct.get("final_url") or str(src)
                 raw_stem = urllib.parse.unquote(Path(urllib.parse.urlparse(str(src)).path).stem) or "media"
-                name = name_override or bc.out_name("", raw_stem)
+                name = name_override or (
+                    ops.direct_media_folder_name(src)
+                    if hasattr(ops, "direct_media_folder_name")
+                    else bc.out_name("", raw_stem)
+                )
                 if direct.get("media_kind") == "audio":
                     return ResolvedMedia(
                         kind="url",

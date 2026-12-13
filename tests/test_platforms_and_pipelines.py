@@ -1146,7 +1146,14 @@ class TestV130Features(VideoDigestTestBase):
     def test_40_playlist_list_pages_and_pyproject_consistency(self):
         self.assertTrue(vsf.is_playlist_url("https://www.youtube.com/playlist?list=PL123", strict_only_playlist=True))
         self.assertFalse(vsf.is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123", strict_only_playlist=True))
-        self.assertFalse(vsf.is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123", strict_only_playlist=False))
+        self.assertTrue(vsf.is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123", strict_only_playlist=False))
+
+        # Direct HTTP media URL folder names avoid collisions across hosts while ignoring ?t=
+        d1 = vsf.direct_media_folder_name("https://a.example.com/demo.mp4")
+        d2 = vsf.direct_media_folder_name("https://b.example.com/demo.mp4")
+        d1_t = vsf.direct_media_folder_name("https://a.example.com/demo.mp4?t=30")
+        self.assertNotEqual(d1, d2)
+        self.assertEqual(d1, d1_t)
 
         fake_pl_json = json.dumps({
             "title": "Demo Playlist",
@@ -1158,7 +1165,7 @@ class TestV130Features(VideoDigestTestBase):
         })
         buf_pl = io.StringIO()
         with mock.patch("video_scene_frames.run", return_value=subprocess.CompletedProcess(["yt-dlp"], 0, fake_pl_json, "")), \
-             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.youtube.com/playlist?list=PL123", "--json"]), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.youtube.com/watch?v=abc&list=PL123", "--list-pages", "--json"]), \
              contextlib.redirect_stdout(buf_pl):
             rc_pl = vd.main()
         self.assertEqual(rc_pl, 0)
@@ -1168,12 +1175,81 @@ class TestV130Features(VideoDigestTestBase):
         self.assertEqual(pl_res["total_pages"], 2)
         self.assertEqual(pl_res["pages"][0]["url"], "https://www.youtube.com/watch?v=v1")
 
-        # Validate pyproject.toml py-modules cover all scripts/*.py
+        # Validate pyproject.toml py-modules cover runtime scripts/*.py and exclude smoke_local
         repo_root = Path(__file__).resolve().parents[1]
         pyproj_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-        actual_mods = {p.stem for p in (repo_root / "scripts").glob("*.py")}
+        actual_mods = {p.stem for p in (repo_root / "scripts").glob("*.py") if p.stem != "smoke_local"}
         for mod in actual_mods:
             self.assertIn(f'"{mod}"', pyproj_txt, f"pyproject.toml missing py-module: {mod}")
+        self.assertNotIn('"smoke_local"', pyproj_txt)
+
+    def test_43_cached_focus_time_partial_update(self):
+        from PIL import Image
+        arch = self.out_dir / "BV1fc1234567_缓存焦点测试"
+        (arch / "frames").mkdir(parents=True, exist_ok=True)
+        (arch / "sheets").mkdir(parents=True, exist_ok=True)
+        f10 = arch / "frames" / "f00010.00s.jpg"
+        Image.new("RGB", (320, 180), (20, 40, 60)).save(f10)
+        (arch / "index.md").write_text("# 缓存焦点测试\n\nold\n", encoding="utf-8")
+        (arch / "meta.json").write_text(
+            json.dumps({
+                "info": {
+                    "kind": "bilibili",
+                    "bvid": "BV1fc1234567",
+                    "page": 1,
+                    "total_pages": 1,
+                    "title": "缓存焦点测试",
+                    "duration": 120.0,
+                    "url": "https://www.bilibili.com/video/BV1fc1234567",
+                    "sub_src": "AI字幕",
+                    "transcript": "测试字幕",
+                    "segments": [(0.0, 10.0, "测试字幕")],
+                },
+                "points": [10.0],
+                "frames": [{"t": 10.0, "file": str(f10), "representative": True}],
+                "contact_sheets": [],
+                "sheet_layout": {},
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # Case A: missing frame near ?t=45 -> grab_at 1 frame & refresh index/meta
+        grab_calls = []
+        def fake_grab_at(src, outroot, pts, **kw):
+            grab_calls.append(list(pts))
+            fp = arch / "frames" / f"f{pts[0]:08.2f}s.jpg"
+            Image.new("RGB", (320, 180), (80, 100, 120)).save(fp)
+            return {"frames": [{"t": pts[0], "file": str(fp)}]}
+
+        buf1 = io.StringIO()
+        with mock.patch.object(vd, "_LOG_TO_STDERR", True), \
+             mock.patch("video_scene_frames.grab_at", side_effect=fake_grab_at), \
+             contextlib.redirect_stdout(buf1):
+            vd._handle_cached_archive(
+                arch, arch.name, "https://www.bilibili.com/video/BV1fc1234567?t=45",
+                45.0, as_json=True,
+            )
+        self.assertEqual(grab_calls, [[45.0]])
+        r1 = json.loads(buf1.getvalue().strip())
+        self.assertTrue(r1["focus_updated"])
+        self.assertFalse(r1["skipped"])
+        self.assertEqual(r1["focus_time"], 45.0)
+        self.assertEqual(r1["frame_count"], 2)
+        self.assertIn("链接焦点时间", (arch / "index.md").read_text(encoding="utf-8"))
+
+        # Case B: ?t=46 is within +/-3s of 45.0s -> zero-network skip returning focus_time & focus_frame
+        buf2 = io.StringIO()
+        with mock.patch.object(vd, "_LOG_TO_STDERR", True), \
+             mock.patch("video_scene_frames.grab_at", side_effect=AssertionError("should not grab when nearby frame exists")), \
+             contextlib.redirect_stdout(buf2):
+            vd._handle_cached_archive(
+                arch, arch.name, "https://www.bilibili.com/video/BV1fc1234567?t=46",
+                46.0, as_json=True,
+            )
+        r2 = json.loads(buf2.getvalue().strip())
+        self.assertTrue(r2["skipped"])
+        self.assertEqual(r2["focus_time"], 46.0)
+        self.assertTrue(r2["focus_frame"])
 
 
 if __name__ == "__main__":

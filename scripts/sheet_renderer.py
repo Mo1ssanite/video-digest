@@ -357,6 +357,7 @@ def render_subtitle_strip_sheets(
     rows_per_sheet: int = 16,
     max_sheets: int = 3,
     strip_width: int = 960,
+    prefix: str = "sub_strip",
 ):
     """Stack (timestamp, PIL.Image) subtitle strips vertically with timestamp rail; shrink trailing page."""
     from PIL import Image, ImageDraw, ImageFont
@@ -415,7 +416,7 @@ def render_subtitle_strip_sheets(
                 draw.rectangle([0, y, label_w + strip_width - 1, y + gap_px - 1], fill=(70, 75, 85))
                 y += gap_px
 
-        out_p = out_dir / f"sub_strip_{len(sheets) + 1:02d}.jpg"
+        out_p = out_dir / f"{prefix}_{len(sheets) + 1:02d}.jpg"
         canvas.save(str(out_p), quality=88)
         canvas.close()
         sheets.append(str(out_p))

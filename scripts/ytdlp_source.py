@@ -377,8 +377,26 @@ def probe_direct_http_media(url: str, timeout: int = 12):
         return None
 
 
+def direct_media_folder_name(url: str) -> str:
+    """Build a collision-free output folder name for direct HTTP(S) media URLs."""
+    raw = str(url or "").strip()
+    parsed = urllib.parse.urlparse(raw)
+    qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
+    for k in ("t", "start", "time_continue", "start_progress"):
+        qs.pop(k, None)
+    clean_q = urllib.parse.urlencode(sorted((k, v) for k, vals in qs.items() for v in vals))
+    norm = urllib.parse.urlunparse((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, "", clean_q, ""))
+    h8 = hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()[:8]
+    raw_stem = urllib.parse.unquote(Path(parsed.path).stem) or "media"
+    return bc.out_name(f"url_{h8}", raw_stem)
+
+
 def is_playlist_url(url: str, strict_only_playlist: bool = False) -> bool:
-    """Detect external playlist URLs (YouTube playlist?list=... or URLs carrying list= param)."""
+    """Detect external playlist URLs.
+
+    - strict_only_playlist=True: match pure playlist pages (auto directory mode).
+    - strict_only_playlist=False: also match watch?v=...&list=... (explicit --list-pages).
+    """
     s = str(url or "").strip()
     if not bc.is_url(s) or bc.is_bili(s) or dc.is_douyin(s):
         return False
@@ -390,11 +408,11 @@ def is_playlist_url(url: str, strict_only_playlist: bool = False) -> bool:
         return False
     has_list = bool((qs.get("list") or [""])[0].strip())
     has_video = bool((qs.get("v") or [""])[0].strip())
-    if path_low.rstrip("/").endswith("/playlist") and has_list:
-        return True
-    if strict_only_playlist:
+    if not has_list:
         return False
-    return has_list and not has_video
+    if strict_only_playlist:
+        return bool(path_low.rstrip("/").endswith("/playlist") or not has_video)
+    return True
 
 
 def ytdlp_playlist_items(url: str, timeout: int = 45, max_items: int = 200, run_fn=None) -> dict:

@@ -408,6 +408,7 @@ _ytdlp_est_bytes = ys._ytdlp_est_bytes
 _ytdlp_codec_rank = ys._ytdlp_codec_rank
 ytdlp_pick_streams = ys.ytdlp_pick_streams
 url_folder_name = ys.url_folder_name
+direct_media_folder_name = ys.direct_media_folder_name
 is_direct_media_url = ys.is_direct_media_url
 probe_direct_http_media = ys.probe_direct_http_media
 is_playlist_url = ys.is_playlist_url
@@ -1203,7 +1204,45 @@ def grab_at(
         should_sheet = (sheet_mode == "on" and len(frames) >= 1) or (sheet_mode == "auto" and len(frames) >= 4)
         if should_sheet:
             at_tag = f"{_fmt_range_tag(frames[0][0])}_{_fmt_range_tag(frames[-1][0])}"
-            sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", prefix=f"at_{at_tag}")
+            crop_pairs = [(item["t"], item["crop_file"]) for item in frame_items if item.get("crop_file")]
+            if crop_parsed and crop_pairs:
+                from PIL import Image
+                first_w = first_h = 0
+                try:
+                    with Image.open(crop_pairs[0][1]) as _im0:
+                        first_w, first_h = _im0.size
+                except Exception:
+                    first_w = first_h = 0
+                if first_h > 0 and (first_w / float(first_h)) > 2.5:
+                    strip_items = []
+                    try:
+                        for t_c, cp_path in crop_pairs:
+                            with Image.open(cp_path) as _cim:
+                                strip_items.append((t_c, _cim.copy()))
+                        sheets, sheet_meta = render_subtitle_strip_sheets(
+                            strip_items,
+                            outdir / "sheets",
+                            rows_per_sheet=16,
+                            max_sheets=3,
+                            strip_width=960,
+                            prefix=f"at_{at_tag}_crop",
+                        )
+                        sheet_meta["mode"] = "crop_strips"
+                    finally:
+                        for _, _sim in strip_items:
+                            try:
+                                _sim.close()
+                            except Exception:
+                                pass
+                else:
+                    sheets, sheet_meta = build_contact_sheets(
+                        crop_pairs, outdir / "sheets", prefix=f"at_{at_tag}_crop"
+                    )
+                    sheet_meta["mode"] = "crop_grid"
+            else:
+                sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", prefix=f"at_{at_tag}")
+                if sheet_meta:
+                    sheet_meta["mode"] = "grid"
             if sheets:
                 log(f"      已生成定点联系表 {len(sheets)} 张 → {sheets[0]}")
 
@@ -1429,10 +1468,19 @@ def find_and_grab(
                 if ch_title and q_norm in _norm_sub_text(ch_title):
                     st_t = round(float(ch.get("from") or 0.0), 2)
                     en_t = round(float(ch.get("to") or st_t), 2)
+                    target_t = st_t
+                    if pad_val <= 0 and (
+                        (en_t - st_t >= 6.0)
+                        or (en_t <= st_t and (duration <= 0.0 or st_t + 2.0 < duration))
+                    ):
+                        shifted = st_t + 1.5
+                        if duration > 0.2:
+                            shifted = min(shifted, duration - 0.15)
+                        target_t = round(max(st_t, shifted), 2)
                     ch_hits.append({
                         "start": st_t,
                         "end": en_t,
-                        "t": st_t,
+                        "t": target_t,
                         "text": ch_title,
                         "source": ch_src,
                     })

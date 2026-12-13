@@ -2,6 +2,17 @@
 
 All notable changes to `video-digest` are documented in this file.
 
+## [v1.4.1] - 2026-12-13
+
+### Fixed & Refined
+- **缓存命中 + `?t=` 焦点时间局部刷新**：重复传入带 `?t=` 的已归档链接时，若现有 `frames/` ±3s 内已有帧则零网络跳过并回传 `focus_time` 与 `focus_frame`；若缺失则仅补抽 1 帧并刷新 `index.md`、`meta.json` 与联系表（`focus_updated: true`）。
+- **弹幕高能克制分档**：有字幕的 ≥3 分钟视频精简为最多 3 条高能时段且仅作软加权；无字幕视频保持最多 5 条（无官方章节时前 3 点保底入帧）。
+- **课代表时间轴双向解析**：`extract_comment_timeline()` 兼容「标题在前，时间在后」与「时间在前，标题在后」两种评论写法。
+- **`--find` 章节落点防黑场微偏**：回退命中章节/课代表时间轴且未传 `--pad`（跨度 ≥6s）时，自动向后微偏 `+1.5s` 避开转场黑场；若起点附近已有帧仍直接复用。
+- **`--at` 搭配 `--crop` 智能拼图**：细长裁切（宽高比 >2.5，如 `bottom`/`top`）自动拼成竖向条带图（宽 960px 不缩糊，`mode: "crop_strips"`），常规方框裁切拼成网格联系表（`mode: "crop_grid"`）。
+- **外部播单 `--list-pages` 与直链目录防撞名**：显式 `--list-pages` 现在支持 `watch?v=...&list=PL...` 播单链接；HTTP 直链目录名加入 8 位规范化 URL 哈希（忽略 `t`/`start` 等时间戳参数），避免不同站点同名文件互相覆盖。
+- **`pyproject.toml` 清理**：从 `py-modules` 中移除开发回归脚本 `smoke_local`。
+
 ## [v1.4.0] - 2026-12-13
 
 ### Added

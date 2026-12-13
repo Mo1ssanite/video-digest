@@ -61,9 +61,10 @@ Measured on a standard residential broadband connection (reproducible locally vi
 
 | Scenario | Stream Strategy | Output | Elapsed |
 | :--- | :--- | :--- | ---: |
-| **12s Local Synthetic Hard-Sub Clip** | Local decode + edge-diff strips | `4` frames / `1` contact sheet + `1` strip (`0` warnings) | `1.11s` |
-| **11s Bilibili Short Video** (no captions) | Single-stream `2.6 MB` (`wbi/v2` early stop) | `3` frames / `1` contact sheet (`0` warnings) | `4.27s` |
-| **24.1m Bilibili Long Video** (AI captions) | `360p` probe `22.7 MB` + `1080p` Range seeks + nav table | `54` frames / `6` sheets + `3` strips + `7,812` chars (`0` warnings) | `86.67s` |
+| **12s Local Synthetic Hard-Sub Clip** | Local decode + edge-diff strips | `4` frames / `1` contact sheet + `1` strip (`0` warnings) | `1.22s` |
+| **6s Local Synthetic Audio Clip** | Local probe (auto-skip frames) | `0` frames / `media_kind: "audio"` (`0` warnings) | `0.29s` |
+| **11s Bilibili Short Video** (no captions) | Single-stream `1.5 MB` (`wbi/v2` early stop) | `3` frames / `1` contact sheet (`0` warnings) | `5.33s` |
+| **24.1m Bilibili Long Video** (AI captions) | `360p` probe `22.7 MB` + `1080p` Range seeks + nav table | `54` frames / `6` sheets + `3` strips + `7,812` chars (`0` warnings) | `154.91s` |
 | **24.1m `--range 10:00-12:00` Drill-Down** | Remote Range rescan; reused `6` frames + grabbed `11` | `2` isolated range sheets + excerpt | `33.89s` |
 | **6.6s Douyin 4K Portrait Clip** | Skipped `51.5 MB` source; single `1080p` `2.8 MB` pull | `4` frames / `1` `2×2` contact sheet | `5.3s` |
 | **535.7s Douyin Landscape Tutorial** | Single `720p` `31.4 MB` pull + zero-bandwidth strips | `39` frames / `5` sheets + `3` strips (`48` cues) | `41.9s` |
@@ -151,7 +152,7 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 | `--max-frames` | Both | Keyframe cap (auto-scales: 8–18 for ≤60s, 40/60 for 1–20m, 54/72/90 for 20m+) |
 | `--range "35:00-55:00"` | `video_scene_frames.py` | Remote HTTP Range drill-down on an interval without re-downloading full video or overwriting `meta.json` |
 | `--find "term1,term2"` | `video_scene_frames.py` | Look up terms in archived subtitle segments (falls back to chapters/comment timeline), reuse existing frames or seek missing timestamps |
-| `--at "02:40,165.5"` | `video_scene_frames.py` | Extract exact full-res frames at given timestamps (pairs with `--pad`, `--crop`, and auto contact sheet at ≥4 frames) |
+| `--at "02:40,165.5"` | `video_scene_frames.py` | Extract exact full-res frames at given timestamps (pairs with `--pad`, `--crop`, and auto contact sheet at ≥4 frames; vertical strips for wide crops like `bottom`) |
 | `--sheet auto\|on\|off` / `--no-sheet` | `video_scene_frames.py` | Control isolated `sheets/at_*.jpg` contact sheet generation for `--at` |
 | `--subtitle-strip auto\|on\|off` | Both | Generate `<= 3` hard-subtitle strip sheets (`video_digest.py` defaults to `auto`) |
 | `--whisper` | `video_digest.py` | Optional local speech-to-text via `faster-whisper` when no platform subtitles exist |

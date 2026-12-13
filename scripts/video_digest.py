@@ -104,7 +104,8 @@ def gather_bili(
     if include_danmaku and cid and (not text or duration >= 180.0):
         dm_items = bc.fetch_danmaku(cid, cookie=cookie)
         if dm_items:
-            danmaku_peaks = bc.detect_danmaku_peaks(dm_items, duration=duration, max_peaks=5)
+            dm_cap = 3 if text else 5
+            danmaku_peaks = bc.detect_danmaku_peaks(dm_items, duration=duration, max_peaks=dm_cap)
 
     url = "https://www.bilibili.com/video/%s" % bvid
     if actual_page > 1:
@@ -858,7 +859,7 @@ def main():
                 if isinstance(direct_info, dict):
                     tmp = Path(tempfile.mkdtemp(prefix="vd_"))
                     raw_stem = urllib.parse.unquote(Path(urllib.parse.urlparse(src).path).stem) or "media"
-                    folder_name = bc.out_name("", raw_stem)
+                    folder_name = vsf.direct_media_folder_name(src)
                     final_url = direct_info.get("final_url") or src
                     is_audio_url = direct_info.get("media_kind") == "audio"
                     if (not is_audio_url and not a.no_frames) or a.whisper:
@@ -923,10 +924,17 @@ def main():
 
                     probe_dir_pre = out_root / folder_name
                     if not a.force and bc.already_processed(probe_dir_pre):
-                        log("[跳过] 已有档案：%s" % probe_dir_pre)
-                        log("        要重跑加 --force")
-                        if a.json:
-                            _emit_skip_json(probe_dir_pre, folder_name)
+                        _handle_cached_archive(
+                            probe_dir_pre,
+                            folder_name,
+                            src,
+                            focus_t_url,
+                            fallback_info=None,
+                            bili_view=None,
+                            no_frames=bool(a.no_frames),
+                            anonymous_bili=False,
+                            as_json=bool(a.json),
+                        )
                         return 0
 
                     need_whisper_dl = (not text) and bool(a.whisper)
@@ -996,10 +1004,17 @@ def main():
 
         probe_dir = out_root / folder_name
         if not a.force and bc.already_processed(probe_dir):
-            log("[跳过] 已有档案：%s" % probe_dir)
-            log("        要重跑加 --force")
-            if a.json:
-                _emit_skip_json(probe_dir, folder_name, info, anonymous_bili=is_anonymous_bili)
+            _handle_cached_archive(
+                probe_dir,
+                folder_name,
+                process_src,
+                info.get("focus_time"),
+                fallback_info=info,
+                bili_view=bili_view,
+                no_frames=bool(a.no_frames),
+                anonymous_bili=is_anonymous_bili,
+                as_json=bool(a.json),
+            )
             return 0
 
         frames, points = [], []
@@ -1158,7 +1173,152 @@ def main():
             shutil.rmtree(tmp, ignore_errors=True)
 
 
-def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None, anonymous_bili: bool = False):
+def _handle_cached_archive(
+    probe_dir: Path,
+    folder_name: str,
+    process_src: str,
+    focus_time,
+    fallback_info: dict = None,
+    bili_view=None,
+    no_frames: bool = False,
+    anonymous_bili: bool = False,
+    as_json: bool = False,
+):
+    """Skip cached archive normally, or selectively grab+refresh when a new ?t= focus frame is missing."""
+    meta_path = probe_dir / "meta.json"
+    old_meta = {}
+    old_info = dict(fallback_info or {})
+    if meta_path.exists():
+        try:
+            old_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(old_meta.get("info"), dict):
+                old_info = dict(old_meta["info"])
+        except Exception:
+            old_meta = {}
+
+    old_dur = float(old_info.get("duration") or (old_meta.get("probe") or {}).get("duration") or 0.0)
+    valid_focus = None
+    if focus_time is not None:
+        try:
+            fv = float(focus_time)
+            if fv > 0.0 and (old_dur <= 0.0 or fv <= old_dur):
+                valid_focus = round(fv, 2)
+        except (TypeError, ValueError):
+            valid_focus = None
+
+    can_grab_focus = bool(
+        valid_focus is not None
+        and (not no_frames)
+        and old_info.get("media_kind") not in ("images", "audio")
+    )
+    if can_grab_focus:
+        existing = vsf._collect_existing_frames(probe_dir, old_meta)
+        nearest = min(existing, key=lambda item: abs(item[0] - valid_focus)) if existing else None
+        if nearest is not None and abs(nearest[0] - valid_focus) <= 3.0:
+            log("[跳过] 已有档案（已含 %.1fs 附近帧）：%s" % (valid_focus, probe_dir))
+            if as_json:
+                _emit_skip_json(
+                    probe_dir, folder_name, fallback_info=old_info,
+                    anonymous_bili=anonymous_bili, focus_time=valid_focus, focus_frame=nearest[1],
+                )
+            return
+
+        log("[焦点更新] 已有档案缺少 %.1fs 附近帧，按需补抽 1 帧并刷新索引..." % valid_focus)
+        try:
+            grabbed = vsf.grab_at(
+                process_src,
+                probe_dir.parent,
+                [valid_focus],
+                name_override=folder_name,
+                bili_view=bili_view,
+                make_sheet="off",
+            )
+            g_frames = grabbed.get("frames") or []
+            if g_frames:
+                new_t = round(float(g_frames[0]["t"]), 3)
+                new_file = str(g_frames[0]["file"])
+                raw_frames = list(old_meta.get("frames") or [])
+                rep_map = {}
+                non_rep = []
+                for item in raw_frames:
+                    if isinstance(item, dict):
+                        fp = str(item.get("file") or "")
+                        if not fp:
+                            continue
+                        if item.get("representative", True):
+                            rep_map[round(float(item.get("t") or 0.0), 2)] = {"t": float(item.get("t") or 0.0), "file": fp, "representative": True}
+                        else:
+                            non_rep.append(item)
+                rep_map[round(new_t, 2)] = {"t": new_t, "file": new_file, "representative": True}
+                rep_list = [rep_map[k] for k in sorted(rep_map.keys())]
+                rep_pairs = [(r["t"], r["file"]) for r in rep_list if Path(r["file"]).is_file()]
+                sheets, sheet_meta = vsf.build_contact_sheets(rep_pairs, probe_dir / "sheets")
+                old_points = sorted(set([round(float(p), 3) for p in (old_meta.get("points") or [])] + [new_t]))
+                old_info["focus_time"] = valid_focus
+                old_info["contact_sheets"] = sheets
+                old_info["sheet_layout"] = sheet_meta
+
+                md_path = probe_dir / "index.md"
+                bc.atomic_write(md_path, render_md(old_info, rep_list, old_points))
+                new_meta = dict(old_meta)
+                new_meta["info"] = old_info
+                new_meta["points"] = old_points
+                new_meta["frames"] = rep_list + non_rep
+                new_meta["contact_sheets"] = sheets
+                new_meta["sheet_layout"] = sheet_meta
+                bc.atomic_write(meta_path, json.dumps(new_meta, ensure_ascii=False, indent=2))
+                if as_json:
+                    _emit_json({
+                        "ok": True,
+                        "name": folder_name,
+                        "out_dir": str(probe_dir),
+                        "index_md": str(md_path),
+                        "meta_json": str(meta_path),
+                        "contact_sheets": sheets,
+                        "sheet_layout": sheet_meta,
+                        "subtitle_strips": new_meta.get("subtitle_strips") or old_info.get("subtitle_strips") or [],
+                        "frame_count": len(rep_list),
+                        "subtitle_source": old_info.get("sub_src") or "",
+                        "subtitle_chars": len(old_info.get("transcript") or ""),
+                        "video_kind": old_info.get("video_kind"),
+                        "media_kind": old_info.get("media_kind") or "video",
+                        "duration": old_info.get("duration"),
+                        "total_pages": int(old_info.get("total_pages") or 1),
+                        "pages": old_info.get("pages") or [],
+                        "is_long_video": bool(old_info.get("sections")),
+                        "sections_count": len(old_info.get("sections") or []),
+                        "chapters_count": len(old_info.get("chapters") or []),
+                        "comment_timeline_count": len(old_info.get("comment_timeline") or []),
+                        "danmaku_peaks_count": len(old_info.get("danmaku_peaks") or []),
+                        "focus_time": valid_focus,
+                        "focus_frame": new_file,
+                        "focus_updated": True,
+                        "comments_count": len(old_info.get("comments") or []),
+                        "has_official_summary": bool(old_info.get("official_summary")),
+                        "anonymous_bili": bool(anonymous_bili),
+                        "skipped": False,
+                    })
+                return
+        except Exception as e:
+            log("[焦点更新] 补抽失败，保留原档案: %s" % str(e)[:120])
+
+    log("[跳过] 已有档案：%s" % probe_dir)
+    log("        要重跑加 --force")
+    if as_json:
+        _emit_skip_json(
+            probe_dir, folder_name, fallback_info=old_info,
+            anonymous_bili=anonymous_bili, focus_time=valid_focus,
+        )
+
+
+def _emit_skip_json(
+    out_dir: Path,
+    folder_name: str,
+    fallback_info: dict = None,
+    anonymous_bili: bool = False,
+    focus_time=None,
+    focus_frame: str = None,
+):
     meta_path = out_dir / "meta.json"
     info = dict(fallback_info or {})
     frames, sheets, layout = [], [], {}
@@ -1196,7 +1356,8 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "chapters_count": len(info.get("chapters") or []),
         "comment_timeline_count": len(info.get("comment_timeline") or []),
         "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
-        "focus_time": info.get("focus_time"),
+        "focus_time": focus_time if focus_time is not None else info.get("focus_time"),
+        "focus_frame": focus_frame,
         "comments_count": len(info.get("comments") or []),
         "has_official_summary": bool(info.get("official_summary")),
         "anonymous_bili": bool(anonymous_bili),

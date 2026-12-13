@@ -1061,6 +1061,66 @@ class TestV102Enhancements(VideoDigestTestBase):
         self.assertEqual(res["total_pages"], 2)
         self.assertEqual(res["total_duration"], 300.0)
 
+    def test_41_comment_timeline_bidirectional_and_danmaku_cap(self):
+        # Title-before-timestamp multiline comment
+        cm_rev = [{
+            "author": "课代表B",
+            "likes": 200,
+            "pinned": False,
+            "text": "开场引入 00:10 核心原理 02:30 实操演示 05:10 总结回顾 09:00",
+            "_raw_text": "开场引入 00:10\n核心原理：02:30\n实操演示 05:10-06:00\n总结回顾 09:00",
+        }]
+        tl_rev = bc.extract_comment_timeline(cm_rev, duration=600.0)
+        self.assertEqual(len(tl_rev), 4)
+        self.assertEqual(tl_rev[0]["title"], "开场引入")
+        self.assertEqual(tl_rev[0]["from"], 10.0)
+        self.assertEqual(tl_rev[1]["title"], "核心原理")
+        self.assertEqual(tl_rev[2]["from"], 310.0)
+        self.assertEqual(tl_rev[2]["to"], 360.0)
+
+        # Single-line title-before-timestamp fallback
+        cm_single = [{
+            "author": "课代表C",
+            "likes": 50,
+            "pinned": False,
+            "text": "开场白 00:05 正文讲解 01:20 结尾总结 03:40",
+        }]
+        tl_s = bc.extract_comment_timeline(cm_single, duration=300.0)
+        self.assertEqual(len(tl_s), 3)
+        self.assertEqual(tl_s[1]["title"], "正文讲解")
+        self.assertEqual(tl_s[1]["from"], 80.0)
+
+        # Danmaku peak cap: 3 with subtitles vs 5 without subtitles
+        dm_items = []
+        for idx, center in enumerate([25.0, 80.0, 140.0, 200.0, 260.0]):
+            for j in range(16):
+                dm_items.append((center + j * 0.1, f"高能{idx}"))
+        for i in range(60):
+            dm_items.append((i * 5.0, f"普通{i}"))
+
+        fake_view = {
+            "aid": 1, "cid": 222, "title": "弹幕分档测试", "duration": 310,
+            "owner": {"name": "UP", "mid": 99},
+            "pages": [{"page": 1, "cid": 222, "part": "P1", "duration": 310}],
+        }
+        with mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("有字幕文本", "AI字幕", "ai-zh", [(0.0, 5.0, "有字幕文本")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=dm_items):
+            info_sub, _ = vd.gather_bili("https://www.bilibili.com/video/BV1dm1234567", cookie="")
+        self.assertLessEqual(len(info_sub["danmaku_peaks"]), 3)
+
+        with mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("", "无字幕", "", [])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=dm_items):
+            info_nosub, _ = vd.gather_bili("https://www.bilibili.com/video/BV1dm1234567", cookie="")
+        self.assertEqual(len(info_nosub["danmaku_peaks"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

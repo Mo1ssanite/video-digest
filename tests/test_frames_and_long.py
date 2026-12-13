@@ -850,6 +850,60 @@ class TestLongVideoOptimization(VideoDigestTestBase):
             self.assertGreaterEqual(l1, l0)
             self.assertTrue(md_lines[l0 - 1].startswith("["), f"L{l0} expected timestamp line, got: {md_lines[l0 - 1]!r}")
 
+    def test_42_at_crop_smart_sheet_and_find_chapter_offset(self):
+        from PIL import Image
+        src_mp4 = Path(self.tmp) / "crop_at.mp4"
+        src_mp4.write_bytes(b"mock")
+
+        def fake_grab(pts, outdir, **kw):
+            outdir = Path(outdir)
+            outdir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in pts:
+                fp = outdir / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (640, 360), (40, 80, 120)).save(fp)
+                out.append((t, str(fp)))
+            return out
+
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value={"width": 640, "height": 360, "fps": 25.0, "duration": 60.0, "has_video": True, "media_kind": "video"}), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab):
+            r_bottom = vsf.grab_at(str(src_mp4), self.out_dir, [1.0, 5.0, 10.0, 15.0], crop_spec="bottom", make_sheet="auto")
+            self.assertEqual(r_bottom["sheet_layout"].get("mode"), "crop_strips")
+            self.assertIn("_crop_", Path(r_bottom["contact_sheets"][0]).name)
+
+            r_center = vsf.grab_at(str(src_mp4), self.out_dir, [1.0, 5.0, 10.0, 15.0], crop_spec="center", make_sheet="auto")
+            self.assertEqual(r_center["sheet_layout"].get("mode"), "crop_grid")
+            self.assertIn("_crop_", Path(r_center["contact_sheets"][0]).name)
+
+        # --find chapter fallback offsets +1.5s when span >= 6s and no pad given
+        arch = self.out_dir / "ch_off_arch"
+        (arch / "frames").mkdir(parents=True, exist_ok=True)
+        (arch / "meta.json").write_text(
+            json.dumps({
+                "source": str(src_mp4),
+                "info": {
+                    "duration": 120.0,
+                    "segments": [],
+                    "chapters": [{"from": 40.0, "to": 80.0, "title": "基准测试环节"}],
+                },
+                "frames": [],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        captured_pts = []
+        def fake_grab_at(s, outroot, pts, **kw):
+            captured_pts.extend(pts)
+            fp = arch / "frames" / f"f{pts[0]:08.2f}s.jpg"
+            Image.new("RGB", (320, 180), (10, 20, 30)).save(fp)
+            return {"frames": [{"t": pts[0], "file": str(fp)}]}
+
+        with mock.patch("video_scene_frames.grab_at", side_effect=fake_grab_at):
+            fres = vsf.find_and_grab(str(arch), self.out_dir, "基准测试")
+        self.assertEqual(captured_pts, [41.5])
+        self.assertEqual(fres["matches"][0]["t"], 41.5)
+        self.assertEqual(fres["matches"][0]["segment_start"], 40.0)
+
 
 if __name__ == "__main__":
     unittest.main()
