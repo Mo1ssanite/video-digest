@@ -18,11 +18,11 @@ description: >-
 | 需求类型 | 命令入口 | 说明 |
 |---|---|---|
 | **只看画面**（穿搭、舞蹈、动作、镜头构图、UI 操作录屏） | `python scripts/video_scene_frames.py <src> --json` | 不取字幕，直接分块差分抽帧 + 拼联系表 |
-| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md`（多 P 自动附分集目录） |
-| **只查 B 站多 P 分集目录 / 只取字幕不要图** | `python scripts/video_digest.py <src> --list-pages --json` 或 `--no-frames --json` | 免 `ffmpeg` 快速看多 P 集数时长，或只拉字幕整理 `index.md` |
-| **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 从归档字幕反查精确秒数，复用或补抽高清帧并输出底部放大裁切图 |
+| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md`（支持 `?t=` 焦点时间、多 P/合集提示、课代表时间轴与弹幕高能参考；纯音频自动跳过抽帧） |
+| **只查 B 站多 P / 合集或外部播单目录** | `python scripts/video_digest.py <src> --list-pages --json` 或 `--no-frames --json` | 免 `ffmpeg` 快速看多 P / 合集 / Playlist 清单，或只拉字幕整理 `index.md`（纯合集/播单链会自动转目录模式） |
+| **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 从归档字幕（无命中时回退章节/课代表时间轴）反查精确秒数，复用或补抽高清帧并输出底部放大裁切图 |
 | **局部区间高密度下钻** | `python scripts/video_scene_frames.py <档案目录或原链> --range 35:00-55:00 --json` | 零整片重下，仅通过远程 Range 局部扫描指定时间段，复用已有帧并输出独立区间联系表 |
-| **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --crop bottom --json` | 跳过全片探路，直接截取指定 1～2 秒的 1080p 原帧（可选局部放大） |
+| **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --crop bottom --json` | 跳过全片探路，直接截取指定 1080p 原帧（`≥4` 张默认自动拼 `sheets/at_*.jpg` 联系表，可用 `--sheet on/off` 或 `--no-sheet` 控制） |
 
 判断原则：**如果把视频静音播放，我还需要看画面吗？**
 - 只需要看画面 → `video_scene_frames.py`
@@ -34,7 +34,7 @@ description: >-
 
 > **首次自检**：可先运行 `python scripts/video_digest.py --doctor --json`（macOS/Linux 若无 `python` 请用 `python3`）检查环境与凭证；缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
 
-1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`、App 整段分享口令、抖音视频与免 `ffmpeg` 图文、本地文件；建议用 `-o` 指定当前工作区，在技能目录内未传 `-o` 时自动改落 `~/video-digest-out`）：
+1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`/`?t=`、合集、App 分享口令、抖音视频与免 `ffmpeg` 图文、HTTP 直链音视频、本地视频/音频；建议用 `-o` 指定当前工作区，在技能目录内未传 `-o` 时自动改落 `~/video-digest-out`）：
    ```bash
    python scripts/video_digest.py "https://www.bilibili.com/video/BVxxxx" --json      # 分集加 ?p=N
    python scripts/video_digest.py "https://v.douyin.com/Example123/" --json           # 或整段分享口令
@@ -42,7 +42,7 @@ description: >-
    ```
    全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。
 
-2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`。
+2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`media_kind`、`focus_time`。
 
 3. **渐进式阅读与画字互校**：
    - **看图顺序**：先看 `contact_sheets` 把握全片节奏，再按需读 `frames/` 中对应秒数原图；若返回 `subtitle_strips` 可顺手通扫硬字幕（误触装饰条忽略即可，下次加 `--no-subtitle-strip`）。

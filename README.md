@@ -32,7 +32,7 @@
 | **低本机开销** | 优先读取平台字幕与画面硬字幕，默认不跑本地 Whisper / OCR；仅依赖 `ffmpeg` 与 3 个轻量 Python 包，提供 `--doctor` 一键体检 | 不占显存、不拉满 CPU，普通轻薄本无感运行（无字幕时再可选 `--whisper`） |
 | **省 Token 读图与渐进精读** | 8×8 分块检测 + 视觉指向词软加权 + 3 分钟以上动态窗口局部归一化与轮转选点（防高能混剪挤占讲解段）+ 6 帧去重；60s 内封顶 8～18 帧，20m+ 阶梯 54～90 帧并附 `index.md` 精确行号导读表，支持 `--range` 远程局部下钻 | 兼顾首遍覆盖率与极少 Token，超长视频不“中间遗忘”，重点段落可零整片重下二次加密 |
 | **AI 字幕画字互校** | 无 OCR 自动探测底部硬字幕，零额外流量拼出 `≤3` 张条带图（无硬字幕自动跳过）；可疑词用 `--find --crop bottom` 批量复用或放大核对 | 专门解决 AI 字幕专有名词、英文、数字同音误识，又不多耗看图成本 |
-| **口令直塞、跨端通用** | 直接粘贴 B 站 / 抖音 App 整段分享口令；B 站多 P 自动附带分 P 目录（或 `--list-pages` 单查）；抖音免登录支持视频与免 `ffmpeg` 图文；B 站扫码一次自动补指纹并 24h 续期 | 纯 `SKILL.md` + CLI，不绑桌面客户端、无需录屏权限，兼容主流 Agent |
+| **口令直塞、跨端通用** | 直接粘贴 B 站 / 抖音 App 整段分享口令；识别链接 `?t=` 焦点时间、B 站多 P/合集、热评课代表时间轴与弹幕高能锚点；支持 HTTP 直链 Range 直拉、纯音频优雅降级与 YouTube 播单目录；B 站扫码一次自动补指纹并 24h 续期 | 纯 `SKILL.md` + CLI，不绑桌面客户端、无需录屏权限，兼容主流 Agent |
 
 ---
 
@@ -48,10 +48,10 @@
 
 | 视频来源 | 开箱默认能力 | 可选增强 |
 | :--- | :--- | :--- |
-| **B 站**（普通链 / `b23.tv` / 口令 / `?p=N`） | 免登录抽帧、多 P 分集目录（支持 `--list-pages`）、章节目录（必抽）、官方 AI 总结（单独标注）、置顶/热评与公开字幕 | 扫码登录解锁 B 站 AI 字幕与稳定 `1080p` 流 |
+| **B 站**（普通链 / `b23.tv` / 口令 / `?p=N` / 合集） | 免登录抽帧、链接 `?t=` 焦点入帧、多 P 与合集目录（`--list-pages`）、章节/课代表时间轴、弹幕高能参考（`--no-danmaku` 可关）、官方 AI 总结（单独标注）、置顶/热评与公开字幕 | 扫码登录解锁 B 站 AI 字幕与稳定 `1080p` 流 |
 | **抖音**（口令 / `v.douyin.com` / 视频 / 图文） | 免登录直连（无额外依赖）：并发探流、小/近体积单流直拉、长片双流 `Range`、竖屏硬字幕带校准；图文免 `ffmpeg` 按序号拼联系表 | 无字幕视频如需全片逐字转写可加 `--whisper` |
-| **其他网站**（YouTube 等，需可选 `yt-dlp`） | `yt-dlp -j` 提取标题、章节与站内 VTT/SRT 字幕；有直链时自动走低清探路 + 高清 `Range` 单帧与 `--range` 远程下钻，无直链自动回退整段下载 | `--whisper` 兜底转录 |
-| **本地视频**（`.mp4` 等常见格式） | 直接分块抽帧、自适应联系表与自动硬字幕条带 | `--whisper` 本地语音转录（保留时间轴） |
+| **其他网站与直链**（YouTube / 播单 / HTTP `.mp4`/`.mp3`） | 直链音视频免 `yt-dlp` 直接 Range 探测直拉；YouTube 等经可选 `yt-dlp` 提取章节、播单目录与站内字幕，有直链时走双流 `Range` 与 `--range` 下钻，无直链自动回退整段下载 | `--whisper` 兜底转录 |
+| **本地视频 / 音频**（`.mp4`、`.mp3`、`.wav` 等） | 视频分块抽帧、自适应联系表与自动硬字幕条带；纯音频自动跳过抽帧并输出 `media_kind: "audio"` | `--whisper` 本地语音转录（保留时间轴） |
 
 ---
 
@@ -109,6 +109,9 @@ npx skills add Mo1ssanite/video-digest
 git clone https://github.com/Mo1ssanite/video-digest.git
 cd video-digest
 pip install -r requirements.txt
+
+# 方式 C（可选）：注册全局 CLI 命令（video-digest / video-scene-frames / bili-login）
+pip install -e .
 ```
 
 前置要求：系统 `PATH` 中需有 `ffmpeg` 和 `ffprobe`（纯看抖音图文笔记可免装）：
@@ -230,7 +233,8 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | 参数 | 适用脚本 | 说明 |
 | :--- | :--- | :--- |
 | `--doctor` | `video_digest.py` | 离线只读体检（检查 Python、依赖包、`ffmpeg`、`yt-dlp`/`faster-whisper` 与本地凭证配置状态） |
-| `--list-pages` | `video_digest.py` | 仅获取并输出 B 站多 P 分集目录（免 `ffmpeg`、免抽帧） |
+| `--list-pages` | `video_digest.py` | 仅获取并输出 B 站多 P / 合集或外部 Playlist 目录（纯合集/播单链会自动转此模式） |
+| `--no-danmaku` | `video_digest.py` | 关闭 B 站公开弹幕高能锚点抓取与软加权 |
 | `-o <dir>` / `VIDEO_DIGEST_OUT` | 两者 | 指定输出根目录（默认为 `./video-digest-out`；若在技能目录内运行且未设 `-o`，自动改落至 `~/video-digest-out`） |
 | `--max-frames` | 两者 | 最大关键帧预算（默认按片长自适应：60s 内 8～18 帧、1–20m 为 40/60 帧、20m+ 阶梯 54/72/90 帧） |
 | `--fps` | `video_scene_frames.py` | 探路采样帧率（默认自适应：`≤20m` 3.0fps、`20–60m` 1.5fps、`>60m` 1.0fps） |
@@ -243,8 +247,9 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | `--no-comments` / `--no-summary` | `video_digest.py` | 分别跳过 B 站置顶热评或官方 AI 总结与章节 |
 | `--subtitle-strip auto\|on\|off` | 两者 | 底部硬字幕校对条带拼图（`video_digest.py` 默认 `auto`：仅对无人工字幕且检测到硬字幕时零流量生成 `≤3` 张；可用 `--no-subtitle-strip` 关闭） |
 | `--whisper` | `video_digest.py` | 平台无字幕时调用本地 `faster-whisper` 转录（保留时间轴） |
-| `--at "02:40,165.5"` | `video_scene_frames.py` | 按指定时间点直接补抽原图（支持秒数或 `mm:ss`），跳过探路扫描 |
-| `--find "词1,词2"` | `video_scene_frames.py` | 从已归档 `meta.json` 字幕反查精确秒数，优先复用已有截图或按需补抽原帧 |
+| `--at "02:40,165.5"` | `video_scene_frames.py` | 按指定时间点直接补抽原图（支持秒数或 `mm:ss`），跳过探路扫描；`≥4` 张默认自动拼独立 `sheets/at_*.jpg` 联系表 |
+| `--sheet auto\|on\|off` / `--no-sheet` | `video_scene_frames.py` | 配合 `--at` 控制是否生成独立定点联系表 |
+| `--find "词1,词2"` | `video_scene_frames.py` | 从已归档 `meta.json` 字幕（无命中回退章节/课代表时间轴）反查精确秒数，优先复用已有截图或按需补抽原帧 |
 | `--pad 1.5` | `video_scene_frames.py` | 配合 `--at` 或 `--find` 在目标时刻前后扩展 `±N` 秒包络帧 |
 | `--crop bottom` | `video_scene_frames.py` | 配合 `--at` 或 `--find` 裁切放大局部区域（支持 `bottom/top/center/left/right` 或 `x,y,w,h`） |
 | `--dry` | `video_scene_frames.py` | 仅在探路流上试跑选点，不拉取 `1080p` 帧 |
@@ -257,4 +262,5 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 - **差分边界**：探路流在低分辨率下做分块差分，对翻页、切界面、圈画重点、动作切换非常敏感；遇到 1080p 静止画面仅改动极小一两个汉字的场景，建议配合 `--at` 按秒抽原图或专门 OCR 工具核对。
 - **合规边界**：B 站与抖音适配均只访问公开可见内容，不提供私密权限突破或人机验证码绕过。
 - **本地回归验证**：`python scripts/smoke_local.py --skip-long`（或完整跑含长片的全部固定公开样本，仅建议本地运行，不纳入云端 CI 以免海外 Runner 被平台风控）。
+- **更新日志**：[CHANGELOG.md](CHANGELOG.md)
 - License: [MIT](LICENSE)

@@ -33,6 +33,12 @@ DEFAULT_CASES = [
         "long": False,
     },
     {
+        "id": "local_audio",
+        "kind": "local_audio_synth",
+        "desc": "6s 合成纯音频文件（验证自动跳过抽帧与 media_kind=audio）",
+        "long": False,
+    },
+    {
         "id": "bili_short_nosub",
         "kind": "digest",
         "url": "https://www.bilibili.com/video/BV187C3zkECh",
@@ -94,6 +100,20 @@ def _make_synth_local_video(work_dir: Path) -> Path:
     return mp4_path
 
 
+def _make_synth_local_audio(work_dir: Path) -> Path:
+    """Create a 6s synthetic sine-wave MP3 for audio-only graceful degradation testing."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    audio_path = work_dir / "smoke_audio.mp3"
+    r = subprocess.run([
+        "ffmpeg", "-v", "error", "-y",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+        "-q:a", "4", str(audio_path),
+    ], capture_output=True, text=True, timeout=60)
+    if r.returncode != 0 or not audio_path.exists():
+        raise RuntimeError(f"合成测试音频失败: {(r.stderr or '')[:200]}")
+    return audio_path
+
+
 def _extract_bw_note(stderr_text: str) -> str:
     m_single = re.search(r"直拉流\s+([\d.]+MB)", stderr_text or "")
     if m_single:
@@ -115,6 +135,9 @@ def run_case(case: dict, work_root: Path, timeout: int = 300) -> dict:
     if kind == "local_synth":
         mp4 = _make_synth_local_video(work_root / f"{cid}_src")
         cmd = [sys.executable, vd_script, str(mp4), "-o", str(out_dir), "--subtitle-strip", "on", "--force", "--json"]
+    elif kind == "local_audio_synth":
+        mp3 = _make_synth_local_audio(work_root / f"{cid}_src")
+        cmd = [sys.executable, vd_script, str(mp3), "-o", str(out_dir), "--force", "--json"]
     elif kind == "list_pages":
         cmd = [sys.executable, vd_script, case["url"], "--list-pages", "--json"]
     else:
@@ -137,6 +160,10 @@ def run_case(case: dict, work_root: Path, timeout: int = 300) -> dict:
 
     ok = proc.returncode == 0 and bool(payload.get("ok"))
     archive_problems = []
+    if ok and kind == "local_audio_synth":
+        if payload.get("media_kind") != "audio" or int(payload.get("frame_count") or 0) != 0:
+            ok = False
+            archive_problems.append("纯音频未正确识别或未跳过抽帧")
     if ok and kind in ("local_synth", "digest") and payload.get("out_dir"):
         archive_problems = bc.verify_archive(payload["out_dir"], md_path=payload.get("index_md"))
         if archive_problems:

@@ -32,7 +32,7 @@ Lightweight video-reading Agent Skill & CLI for AI Agents — turn Bilibili, Dou
 | **Minimal Local Footprint** | Prioritizes platform subtitles and burned-in subtitle crops without local Whisper or OCR by default; requires only `ffmpeg` and 3 lightweight Python packages (`numpy`, `Pillow`, `qrcode`), plus `--doctor` diagnostics | No GPU/VRAM overhead, zero heavy ML downloads by default (`--whisper` stays opt-in) |
 | **Token-Efficient Keyframes & Drill-Down** | 8×8 grid diff + visual cue soft boost + adaptive window local normalization (`>= 3 min`, round-robin across windows) + 6-frame sliding dedupe; caps at 8–18 frames under 60s, scales 54–90 frames for 20m+, with `Lx–Ly` line navigation and `--range` remote drill-down | Prevents montage intros from starving lecture slides and keeps long transcripts segmented |
 | **Cross-Checking AI Subtitles** | Zero-OCR edge-diff detector renders `<= 3` hard-subtitle strip sheets at zero extra network cost (auto-skipped when absent); `--find --crop bottom` zooms into suspicious terms | Catches homophone errors, commands, and numbers without sending dozens of full-resolution images |
-| **Share-Text Parsing & Cross-Agent** | Accepts raw Bilibili/Douyin app share messages directly; lists Bilibili multi-part episodes (`--list-pages`); works login-free on Douyin videos & ffmpeg-free image posts | Pure `SKILL.md` + CLI — no screen recording permission or specific IDE required |
+| **Share-Text Parsing & Cross-Agent** | Accepts raw Bilibili/Douyin share text; recognizes `?t=` focus timestamps, Bilibili multi-part/collections, comment timelines, danmaku peaks, direct HTTP media, audio-only fallback, and YouTube playlists | Pure `SKILL.md` + CLI — no screen recording permission or specific IDE required |
 
 ---
 
@@ -48,10 +48,10 @@ A typical archive pairs an adaptive timestamped contact sheet (`sheets/sheet_01.
 
 | Source | Out-of-the-Box Capabilities | Optional Enhancements |
 | :--- | :--- | :--- |
-| **Bilibili** (URL / `b23.tv` / share text / `?p=N`) | Login-free frame probing, multi-part TOC (`--list-pages`), chapters, official AI summary (clearly labeled), pinned/top comments, public captions | Scan QR login once (`bili_login.py`) for Bilibili AI subtitles and `1080p` streams |
+| **Bilibili** (URL / `b23.tv` / share text / `?p=N` / collections) | Login-free probing, `?t=` focus frames, multi-part & collection TOC (`--list-pages`), chapters & comment timelines, danmaku spikes (`--no-danmaku` to skip), official AI summary, pinned/top comments | Scan QR login once (`bili_login.py`) for Bilibili AI subtitles and `1080p` streams |
 | **Douyin** (share text / `v.douyin.com` / video / image post) | Login-free stdlib resolver: concurrent stream probing, single-stream short-clip fast path, ffmpeg-free contact sheets for image posts | `--whisper` for local ASR when no captions exist |
-| **YouTube & Other Sites** (via optional `yt-dlp`) | `yt-dlp -j` metadata, chapters, VTT/SRT captions; automatically uses low-res probe + HTTP Range `1080p` seeking when direct HTTP streams are present (falls back cleanly when only HLS/DASH manifests exist) | `--whisper` fallback when no platform captions exist |
-| **Local Videos** (`.mp4`, `.mkv`, etc.) | Block-diff keyframe extraction, adaptive contact sheets, automatic hard-subtitle strips | `--whisper` local transcription with timestamps |
+| **YouTube, Playlists & Direct HTTP** (`yt-dlp` optional) | Direct `.mp4`/`.mp3` HTTP Range probing without `yt-dlp`; `yt-dlp` metadata, chapters, playlist TOC, captions, and dual-stream Range seeks with clean fallback | `--whisper` fallback when no platform captions exist |
+| **Local Video & Audio** (`.mp4`, `.mp3`, `.wav`, etc.) | Block-diff keyframe extraction, adaptive contact sheets, automatic hard-subtitle strips; audio-only inputs skip frame extraction cleanly (`media_kind: "audio"`) | `--whisper` local transcription with timestamps |
 
 ---
 
@@ -84,6 +84,9 @@ npx skills add Mo1ssanite/video-digest
 git clone https://github.com/Mo1ssanite/video-digest.git
 cd video-digest
 pip install -r requirements.txt
+
+# Optional: register CLI entry points (video-digest / video-scene-frames / bili-login)
+pip install -e .
 ```
 
 Runtime dependency: `ffmpeg` and `ffprobe` on `PATH` (not required for Douyin image-only posts or `--no-frames` / `--list-pages`):
@@ -143,11 +146,13 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 | Flag | Script | Description |
 | :--- | :--- | :--- |
 | `--doctor` | `video_digest.py` | Read-only offline environment check (`ffmpeg`, Python deps, optional tools, local credential status without exposing secrets) |
-| `--list-pages` | `video_digest.py` | Fetch Bilibili multi-part episode list (`--json` supported, requires no `ffmpeg`) |
+| `--list-pages` | `video_digest.py` | Fetch Bilibili multi-part/collection or external playlist TOC (auto-triggered for pure collection/playlist URLs) |
+| `--no-danmaku` | `video_digest.py` | Skip Bilibili public danmaku peak detection |
 | `--max-frames` | Both | Keyframe cap (auto-scales: 8–18 for ≤60s, 40/60 for 1–20m, 54/72/90 for 20m+) |
 | `--range "35:00-55:00"` | `video_scene_frames.py` | Remote HTTP Range drill-down on an interval without re-downloading full video or overwriting `meta.json` |
-| `--find "term1,term2"` | `video_scene_frames.py` | Look up terms in archived subtitle segments, reuse existing frames or seek missing timestamps |
-| `--at "02:40,165.5"` | `video_scene_frames.py` | Extract exact full-res frames at given timestamps (pairs with `--pad` and `--crop`) |
+| `--find "term1,term2"` | `video_scene_frames.py` | Look up terms in archived subtitle segments (falls back to chapters/comment timeline), reuse existing frames or seek missing timestamps |
+| `--at "02:40,165.5"` | `video_scene_frames.py` | Extract exact full-res frames at given timestamps (pairs with `--pad`, `--crop`, and auto contact sheet at ≥4 frames) |
+| `--sheet auto\|on\|off` / `--no-sheet` | `video_scene_frames.py` | Control isolated `sheets/at_*.jpg` contact sheet generation for `--at` |
 | `--subtitle-strip auto\|on\|off` | Both | Generate `<= 3` hard-subtitle strip sheets (`video_digest.py` defaults to `auto`) |
 | `--whisper` | `video_digest.py` | Optional local speech-to-text via `faster-whisper` when no platform subtitles exist |
 | `--json` | Both | Send progress logs to `stderr` and emit single-line JSON to `stdout` |
@@ -159,4 +164,5 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 - **Source Attribution**: `index.md` separates primary materials (metadata, captions, frames), deterministic processing (sections, grids), and platform AI summaries so downstream reasoning preserves provenance.
 - **Compliance**: Bilibili and Douyin adapters access publicly visible data only and do not bypass login gates, private permissions, or CAPTCHAs.
 - **Local Live Regression**: Run `python scripts/smoke_local.py --skip-long` (or full suite) locally before releases; kept out of GitHub CI to avoid datacenter IP rate limits.
+- **Changelog**: [CHANGELOG.md](CHANGELOG.md)
 - License: [MIT](LICENSE)

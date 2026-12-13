@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video-digest"
+version = "1.4.0"
+description = "Lightweight video-reading Agent Skill & CLI for Bilibili, Douyin, YouTube, direct HTTP media, and local files."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+    "Pillow>=10.0",
+    "qrcode>=7.4",
+]
+
+[project.optional-dependencies]
+ytdlp = ["yt-dlp>=2024.1.0"]
+whisper = ["faster-whisper>=1.0"]
+
+[project.scripts]
+video-digest = "video_digest:main"
+video-scene-frames = "video_scene_frames:main"
+bili-login = "bili_login:main"
+
+[tool.setuptools]
+package-dir = { "" = "scripts" }
+py-modules = [
+    "bili_common",
+    "bili_login",
+    "douyin_common",
+    "media_source",
+    "sheet_renderer",
+    "ytdlp_source",
+    "video_scene_frames",
+    "video_digest",
+    "smoke_local",
+]
