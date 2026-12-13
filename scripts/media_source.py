@@ -15,7 +15,7 @@ class ResolvedMedia:
     kind: str  # "bilibili" | "douyin" | "url" | "local"
     source: str
     name: str
-    media_kind: str = "video"  # "video" | "images"
+    media_kind: str = "video"  # "video" | "images" | "audio"
     duration: float = 0.0
     duration_api: float = 0.0
     width: int = 0
@@ -154,6 +154,61 @@ def resolve_media(
         )
 
     if ops.is_url(src):
+        # Fast direct HTTP(S) media path (no yt-dlp required)
+        if url_meta is None and hasattr(ops, "is_direct_media_url") and ops.is_direct_media_url(src):
+            direct = ops.probe_direct_http_media(src)
+            if isinstance(direct, dict):
+                final_url = direct.get("final_url") or str(src)
+                raw_stem = urllib.parse.unquote(Path(urllib.parse.urlparse(str(src)).path).stem) or "media"
+                name = name_override or bc.out_name("", raw_stem)
+                if direct.get("media_kind") == "audio":
+                    return ResolvedMedia(
+                        kind="url",
+                        source=str(src),
+                        name=name,
+                        media_kind="audio",
+                        high_urls=[final_url],
+                        high_headers=direct.get("headers") or "",
+                        probe_ext=direct.get("ext") or "mp3",
+                        raw={"direct": direct},
+                    )
+                bc.require_ffmpeg(need_ffprobe=True)
+                d_hdrs = direct.get("headers") or ""
+                dur = float(ops.stream_duration(final_url, d_hdrs, 0.0) or 0.0)
+                w, h = int(direct.get("width") or 0), int(direct.get("height") or 0)
+                q_label = f"{w}x{h}" if (w and h) else (direct.get("ext") or "mp4")
+                return ResolvedMedia(
+                    kind="url",
+                    source=str(src),
+                    name=name,
+                    media_kind="video",
+                    duration=dur,
+                    width=w,
+                    height=h,
+                    low_urls=[final_url],
+                    high_urls=[final_url],
+                    low_headers=d_hdrs,
+                    high_headers=d_hdrs,
+                    low_q=q_label,
+                    high_q=q_label,
+                    codec=str(direct.get("codec") or ""),
+                    probe_ext=str(direct.get("ext") or "mp4"),
+                    same_stream=True,
+                    prefer_single_high=bool(direct.get("prefer_single_high")),
+                    raw={"direct": direct},
+                    meta_field="url_stream",
+                    meta_summary={
+                        "direct_http": True,
+                        "low_q": q_label,
+                        "high_q": q_label,
+                        "width": w,
+                        "height": h,
+                        "accept_ranges": bool(direct.get("accept_ranges")),
+                        "prefer_single_high": bool(direct.get("prefer_single_high")),
+                        "same_stream": True,
+                    },
+                )
+
         bc.require_ffmpeg(need_ffprobe=True)
         if isinstance(url_meta, dict):
             raw_url_meta = url_meta
@@ -197,13 +252,14 @@ def resolve_media(
     name = name_override or bc.out_name("", lp.stem)
     pm = ops.probe(lp) or {}
     dur = float(pm.get("duration") or 0.0)
+    is_audio_only = bool(pm.get("media_kind") == "audio" or (pm.get("has_video") is False and dur > 0))
     if not for_spot and not for_range and not dur:
         raise RuntimeError(f"读不出视频元数据: {lp}")
     return ResolvedMedia(
         kind="local",
         source=str(src),
         name=name,
-        media_kind="video",
+        media_kind="audio" if is_audio_only else "video",
         duration=dur,
         width=int(pm.get("width") or 0),
         height=int(pm.get("height") or 0),

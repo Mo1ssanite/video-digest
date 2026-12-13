@@ -35,6 +35,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bili_common as bc
 import douyin_common as dc
 import media_source as ms
+import sheet_renderer as sr
+import ytdlp_source as ys
 
 DEFAULT_OUT = bc.default_out_root()
 
@@ -75,30 +77,80 @@ def run(cmd, timeout=None):
 
 
 def probe(path):
-    """Read local video metadata via ffprobe. Returns dict or None."""
+    """Read local video/audio metadata via ffprobe. Returns dict or None."""
     r = run([
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=width,height,r_frame_rate,avg_frame_rate,duration:format=duration",
+        "ffprobe", "-v", "error",
+        "-show_entries", "stream=codec_type,width,height,r_frame_rate,avg_frame_rate,duration,codec_name:stream_disposition=attached_pic:format=duration",
         "-of", "json", str(path),
     ], timeout=60)
     try:
         d = json.loads(r.stdout)
-        st = d["streams"][0]
     except Exception:
         return None
-    dur = d.get("format", {}).get("duration") or st.get("duration") or 0
-    fps_s = st.get("avg_frame_rate") or st.get("r_frame_rate") or "0/1"
-    try:
-        num, den = fps_s.split("/")
-        fps = float(num) / float(den) if float(den) else 0.0
-    except Exception:
-        fps = 0.0
-    return {
-        "width": st.get("width"),
-        "height": st.get("height"),
-        "fps": round(fps, 3),
-        "duration": round(float(dur), 2),
-    }
+    streams = d.get("streams") or []
+    fmt_dur = (d.get("format") or {}).get("duration")
+
+    video_st = None
+    has_audio = False
+    for st in streams:
+        if not isinstance(st, dict):
+            continue
+        ctype = str(st.get("codec_type") or "").lower()
+        disp = st.get("disposition") if isinstance(st.get("disposition"), dict) else {}
+        if ctype == "audio":
+            has_audio = True
+        elif ctype == "video":
+            if int(disp.get("attached_pic") or 0) == 1:
+                continue
+            if video_st is None:
+                video_st = st
+        elif not ctype and st.get("width") and st.get("height") and video_st is None:
+            # Compatibility with minimal mock ffprobe outputs lacking codec_type
+            video_st = st
+
+    if video_st is not None:
+        dur = fmt_dur or video_st.get("duration") or 0
+        fps_s = video_st.get("avg_frame_rate") or video_st.get("r_frame_rate") or "0/1"
+        try:
+            num, den = fps_s.split("/")
+            fps = float(num) / float(den) if float(den) else 0.0
+        except Exception:
+            fps = 0.0
+        return {
+            "width": video_st.get("width"),
+            "height": video_st.get("height"),
+            "fps": round(fps, 3),
+            "duration": round(float(dur), 2),
+            "has_video": True,
+            "has_audio": has_audio,
+            "media_kind": "video",
+        }
+
+    ext_low = Path(str(path)).suffix.lower()
+    if has_audio or (ext_low in ys.DIRECT_AUDIO_EXTS and fmt_dur):
+        try:
+            dur = float(fmt_dur or 0.0)
+        except (TypeError, ValueError):
+            dur = 0.0
+        if dur <= 0.0:
+            for st in streams:
+                if isinstance(st, dict) and str(st.get("codec_type") or "").lower() == "audio":
+                    try:
+                        dur = float(st.get("duration") or 0.0)
+                    except (TypeError, ValueError):
+                        dur = 0.0
+                    if dur > 0.0:
+                        break
+        return {
+            "width": 0,
+            "height": 0,
+            "fps": 0.0,
+            "duration": round(dur, 2),
+            "has_video": False,
+            "has_audio": True,
+            "media_kind": "audio",
+        }
+    return None
 
 
 def is_url(s):
@@ -347,264 +399,40 @@ def effective_probe_timeout(duration: float, base_timeout: int = 180) -> int:
     return min(900, max(int(base_timeout or 180), int(dur * 0.15) + 120))
 
 
-# ---------- Non-Bilibili URL Support (optional yt-dlp) ----------
+# ---------- Non-Bilibili URL Support (delegated to ytdlp_source.py) ----------
 
-def _normalize_ytdlp_chapters(raw_chapters) -> list:
-    out = []
-    for ch in (raw_chapters or []):
-        if not isinstance(ch, dict):
-            continue
-        try:
-            start = float(ch.get("start_time") if ch.get("start_time") is not None else ch.get("from", 0.0))
-        except (TypeError, ValueError):
-            continue
-        try:
-            end = float(ch.get("end_time") if ch.get("end_time") is not None else ch.get("to", 0.0))
-        except (TypeError, ValueError):
-            end = 0.0
-        title = str(ch.get("title") or ch.get("content") or "章节").strip()
-        out.append({"from": max(0.0, start), "to": max(0.0, end), "title": title or "章节"})
-    out.sort(key=lambda x: x["from"])
-    return out
+_normalize_ytdlp_chapters = ys._normalize_ytdlp_chapters
+ytdlp_format_headers = ys.ytdlp_format_headers
+_is_range_direct_format = ys._is_range_direct_format
+_ytdlp_est_bytes = ys._ytdlp_est_bytes
+_ytdlp_codec_rank = ys._ytdlp_codec_rank
+ytdlp_pick_streams = ys.ytdlp_pick_streams
+url_folder_name = ys.url_folder_name
+is_direct_media_url = ys.is_direct_media_url
+probe_direct_http_media = ys.probe_direct_http_media
+is_playlist_url = ys.is_playlist_url
 
 
 def ytdlp_meta(url, timeout=45) -> dict:
     """Fetch metadata (including chapters & format streams) for a non-Bilibili URL via yt-dlp."""
-    try:
-        r = run([
-            "yt-dlp", "--dump-single-json", "--no-playlist",
-            "--no-warnings", "--skip-download", str(url),
-        ], timeout=timeout)
-        if r.returncode != 0 or not (r.stdout or "").strip():
-            return {}
-        d = json.loads(r.stdout)
-        if not isinstance(d, dict):
-            return {}
-        return {
-            "id": str(d.get("id") or "").strip(),
-            "title": str(d.get("title") or "").strip(),
-            "uploader": str(d.get("uploader") or d.get("channel") or "").strip(),
-            "duration": float(d.get("duration") or 0),
-            "description": str(d.get("description") or "").strip(),
-            "webpage_url": str(d.get("webpage_url") or url).strip(),
-            "chapters": _normalize_ytdlp_chapters(d.get("chapters")),
-            "formats": d.get("formats") if isinstance(d.get("formats"), list) else [],
-            "http_headers": d.get("http_headers") if isinstance(d.get("http_headers"), dict) else {},
-            "extractor_key": str(d.get("extractor_key") or d.get("extractor") or "").strip(),
-        }
-    except Exception:
-        return {}
-
-
-def ytdlp_format_headers(headers_dict) -> str:
-    """Format HTTP headers dictionary into ffmpeg -headers CRLF string."""
-    if not isinstance(headers_dict, dict) or not headers_dict:
-        return ""
-    lines = []
-    for k, v in headers_dict.items():
-        ks = str(k or "").strip()
-        vs = str(v or "").replace("\r", " ").replace("\n", " ").strip()
-        if ks and vs:
-            lines.append(f"{ks}: {vs}\r\n")
-    return "".join(lines)
-
-
-def _is_range_direct_format(fmt: dict) -> bool:
-    if not isinstance(fmt, dict):
-        return False
-    u = str(fmt.get("url") or "").strip()
-    if not (u.startswith("http://") or u.startswith("https://")):
-        return False
-    u_path = u.split("?", 1)[0].lower()
-    if u_path.endswith(".m3u8") or u_path.endswith(".mpd"):
-        return False
-    proto = str(fmt.get("protocol") or "").strip().lower()
-    if proto and proto not in ("http", "https"):
-        return False
-    vcodec = str(fmt.get("vcodec") or "").strip().lower()
-    if vcodec == "none":
-        return False
-    return True
-
-
-def _ytdlp_est_bytes(fmt: dict, duration: float):
-    for key in ("filesize", "filesize_approx"):
-        val = fmt.get(key)
-        if val is not None:
-            try:
-                iv = int(val)
-                if iv > 0:
-                    return iv
-            except (TypeError, ValueError):
-                pass
-    try:
-        tbr = float(fmt.get("tbr") or fmt.get("vbr") or 0.0)
-        if tbr > 0 and duration > 0:
-            return int(tbr * 1000.0 * duration / 8.0)
-    except (TypeError, ValueError):
-        pass
-    return None
-
-
-def _ytdlp_codec_rank(fmt: dict) -> int:
-    ext = str(fmt.get("ext") or "").lower()
-    vc = str(fmt.get("vcodec") or "").lower()
-    if ext == "mp4" or "avc" in vc or "h264" in vc:
-        return 3
-    if "vp9" in vc or ext == "webm":
-        return 2
-    if "av01" in vc or "av1" in vc:
-        return 1
-    return 0
-
-
-def ytdlp_pick_streams(raw_meta: dict):
-    """Select direct-HTTP low/high video streams from yt-dlp metadata; return None if unavailable."""
-    if not isinstance(raw_meta, dict):
-        return None
-    formats = [f for f in (raw_meta.get("formats") or []) if _is_range_direct_format(f)]
-    if not formats:
-        return None
-
-    dur = float(raw_meta.get("duration") or 0.0)
-    mid_low = [f for f in formats if 240 <= int(f.get("height") or 0) <= 480]
-    if mid_low:
-        low = min(
-            mid_low,
-            key=lambda f: (abs(int(f.get("height") or 0) - 360), -_ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
-        )
-    else:
-        low = min(
-            formats,
-            key=lambda f: (int(f.get("height") or 99999), -_ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
-        )
-
-    le1080 = [f for f in formats if 0 < int(f.get("height") or 0) <= 1080]
-    if le1080:
-        high = max(
-            le1080,
-            key=lambda f: (int(f.get("height") or 0), _ytdlp_codec_rank(f), float(f.get("tbr") or 0.0)),
-        )
-    else:
-        high = min(
-            formats,
-            key=lambda f: (int(f.get("height") or 99999), -_ytdlp_codec_rank(f), -float(f.get("tbr") or 0.0)),
-        )
-
-    low_url = str(low.get("url") or "").strip()
-    high_url = str(high.get("url") or "").strip()
-    if not low_url or not high_url:
-        return None
-
-    base_headers = raw_meta.get("http_headers") if isinstance(raw_meta.get("http_headers"), dict) else {}
-    low_hdrs = dict(base_headers)
-    if isinstance(low.get("http_headers"), dict):
-        low_hdrs.update(low["http_headers"])
-    high_hdrs = dict(base_headers)
-    if isinstance(high.get("http_headers"), dict):
-        high_hdrs.update(high["http_headers"])
-
-    est_low = _ytdlp_est_bytes(low, dur)
-    est_high = _ytdlp_est_bytes(high, dur)
-    same_stream = low_url == high_url
-    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream)
-
-    def _fmt_q(f):
-        w, h = int(f.get("width") or 0), int(f.get("height") or 0)
-        return f"{w}x{h}" if (w and h) else (f"{h}p" if h else str(f.get("format_id") or "unknown"))
-
-    low_ext = str(low.get("ext") or "mkv").strip().lower() or "mkv"
-    high_ext = str(high.get("ext") or "mkv").strip().lower() or "mkv"
-    if low_ext not in ("mp4", "webm", "mkv", "mov"):
-        low_ext = "mkv"
-    if high_ext not in ("mp4", "webm", "mkv", "mov"):
-        high_ext = "mkv"
-
-    return {
-        "low_url": low_url,
-        "high_url": high_url,
-        "low_ext": low_ext,
-        "high_ext": high_ext,
-        "low_q": _fmt_q(low),
-        "high_q": _fmt_q(high),
-        "low_headers": ytdlp_format_headers(low_hdrs),
-        "high_headers": ytdlp_format_headers(high_hdrs),
-        "width": int(high.get("width") or low.get("width") or 0),
-        "height": int(high.get("height") or low.get("height") or 0),
-        "duration": dur,
-        "same_stream": same_stream,
-        "prefer_single_high": prefer_single_high,
-        "est_low_bytes": est_low,
-        "est_high_bytes": est_high,
-    }
+    return ys.ytdlp_meta(url, timeout=timeout, run_fn=run)
 
 
 def ytdlp_download_probe(stream_url, dst, headers="", retries=2, timeout=180):
     """Download direct HTTP video stream via ffmpeg stream copy (preserves source container)."""
-    url = str(stream_url or "").strip()
-    if not url:
-        raise RuntimeError("外链探路流地址为空")
-    dst = Path(dst)
-    last = ""
-    for attempt in range(max(1, retries)):
-        _unlink_quiet(dst)
-        cmd = ["ffmpeg", "-v", "error", "-y"]
-        if headers:
-            cmd += ["-headers", headers]
-        cmd += ["-i", url, "-c", "copy", str(dst)]
-        try:
-            r = run(cmd, timeout=timeout)
-            if dst.exists() and dst.stat().st_size >= 10240:
-                return dst
-            last = (r.stderr or "").strip()[:300] or f"exit={r.returncode}"
-        except subprocess.TimeoutExpired:
-            last = f"timeout ({timeout}s)"
-        _unlink_quiet(dst)
-        if attempt < retries - 1:
-            time.sleep(1.5 * (attempt + 1))
-    raise RuntimeError(f"外链探路流下载失败（已试 {retries} 次）: {last}")
-
-
-def url_folder_name(url, meta=None) -> str:
-    """Build a collision-free output folder name for non-Bilibili URLs."""
-    m = meta or {}
-    vid_id = str(m.get("id") or "").strip()
-    title = str(m.get("title") or "").strip()
-    if vid_id or title:
-        return bc.out_name(vid_id, title)
-    h = hashlib.sha1(str(url).encode("utf-8", errors="ignore")).hexdigest()[:10]
-    return f"url_{h}"
+    return ys.ytdlp_download_probe(
+        stream_url, dst, headers=headers, retries=retries, timeout=timeout,
+        run_fn=run, unlink_fn=_unlink_quiet,
+    )
 
 
 def fetch_url(url, workdir, quality="low", timeout=600):
-    workdir.mkdir(parents=True, exist_ok=True)
-    tmpl = str(workdir / ("probe.%(ext)s" if quality == "low" else "full.%(ext)s"))
-    fmt = (
-        "worst[ext=mp4]/worst"
-        if quality == "low"
-        else "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080]/best"
-    )
-    cmd = [
-        "yt-dlp", "-f", fmt, "-o", tmpl, "--no-playlist", "--no-warnings",
-        "--no-part", "--force-overwrites",
-    ]
-    if quality == "high":
-        cmd += ["--merge-output-format", "mp4"]
-    cmd.append(url)
-    try:
-        r = run(cmd, timeout=timeout)
-    except FileNotFoundError:
-        raise RuntimeError("未安装 yt-dlp（解析非 B 站链接需要安装 yt-dlp）")
-    if r.returncode != 0:
-        raise RuntimeError(f"下载失败({quality}): {r.stderr.strip()[:500]}")
-    files = sorted(
-        workdir.glob("probe.*" if quality == "low" else "full.*"),
-        key=lambda p: p.stat().st_size,
-        reverse=True,
-    )
-    if not files:
-        raise RuntimeError(f"下载完成但找不到输出文件: {workdir}")
-    return files[0]
+    return ys.fetch_url(url, workdir, quality=quality, timeout=timeout, run_fn=run)
+
+
+def ytdlp_playlist_items(url, timeout=45, max_items=200) -> dict:
+    """Fetch flat playlist entries via yt-dlp without downloading any video."""
+    return ys.ytdlp_playlist_items(url, timeout=timeout, max_items=max_items, run_fn=run)
 
 
 # ---------- Step 1: Probe Scan ----------
@@ -940,390 +768,30 @@ def grab_frames(
     return got
 
 
-# ---------- Step 4: Sliding-Window Dedupe & Portrait/Landscape Contact Sheets ----------
+# ---------- Step 4: Sliding-Window Dedupe & Contact Sheets (delegated to sheet_renderer.py) ----------
 
-def _frame_signature(path, size=(16, 16)):
-    """16x16 grayscale fingerprint (square grid works cleanly for both portrait and landscape)."""
-    try:
-        from PIL import Image
-        with Image.open(path) as im:
-            return im.convert("L").resize(size, Image.Resampling.BILINEAR).tobytes()
-    except Exception:
-        return None
+_frame_signature = sr._frame_signature
+_detect_portrait = sr._detect_portrait
+build_contact_sheets = sr.build_contact_sheets
+detect_bottom_hard_subs_from_arrays = sr.detect_bottom_hard_subs_from_arrays
+render_subtitle_strip_sheets = sr.render_subtitle_strip_sheets
+parse_crop_spec = sr.parse_crop_spec
+crop_frame_file = sr.crop_frame_file
 
 
 def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=6):
-    """
-    Mark representative frames using a sliding window of recent kept signatures
-    (suppresses A -> B -> A talking-head repetition; never deletes files on disk).
-    Returns (kept_frames, skipped_frames).
-    """
-    if len(frames) < 2:
-        return list(frames), []
-
-    kept, skipped = [], []
-    recent_sigs = []
-    win = max(1, int(window or 1))
-
-    for t, path in frames:
-        sig = _frame_signature(path)
-        dup = False
-        if sig is not None and recent_sigs:
-            min_diff = min(
-                sum(abs(a - b) for a, b in zip(sig, prev_sig)) / len(sig)
-                for prev_sig in recent_sigs
-                if len(prev_sig) == len(sig)
-            )
-            dup = min_diff < threshold
-        if dup:
-            skipped.append((t, path))
-        else:
-            kept.append((t, path))
-            if sig is not None:
-                recent_sigs.append(sig)
-                if len(recent_sigs) > win:
-                    recent_sigs.pop(0)
-
-    if len(kept) < min(keep_at_least, len(frames)):
-        log("      去重：差点删光（%d → %d），还原" % (len(frames), len(kept)))
-        kept, skipped = list(frames), []
-
-    if max_keep and max_keep > 1 and len(kept) > max_keep:
-        n = len(kept)
-        idx = sorted(set(round(i * (n - 1) / (max_keep - 1)) for i in range(max_keep)))
-        for i, item in enumerate(kept):
-            if i not in idx:
-                skipped.append(item)
-        kept = [kept[i] for i in idx]
-
-    if skipped:
-        log("      代表帧：%d → %d（其余 %d 张保留在磁盘，未删）"
-            % (len(frames), len(kept), len(skipped)))
-    return kept, skipped
-
-
-def _detect_portrait(frames) -> bool:
-    from PIL import Image
-    for _t, path in frames:
-        try:
-            with Image.open(path) as im:
-                w, h = im.size
-                if w and h:
-                    return h > w
-        except Exception:
-            continue
-    return False
-
-
-def build_contact_sheets(frames, outdir, label_mode="time", prefix="sheet"):
-    """
-    Build contact sheets with automatic portrait/landscape cell layout and aspect-preserving padding.
-    Returns (sheets, sheet_meta) including per-page timestamp span metadata.
-    """
-    try:
-        from PIL import Image, ImageDraw, ImageFont, ImageOps
-    except ImportError:
-        return [], {}
-    if not frames:
-        return [], {}
-
-    n = len(frames)
-    is_portrait = _detect_portrait(frames)
-    use_hours = max(float(t or 0.0) for t, _ in frames) >= 3600.0
-
-    if is_portrait:
-        grid = {
-            1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (2, 2),
-            5: (3, 2), 6: (3, 2),
-        }
-        cols, rows = grid.get(n, (3, 2))
-        cell = (540, 960) if n <= 2 else (450, 800)
-    else:
-        grid = {
-            1: (1, 1), 2: (2, 1), 3: (3, 1), 4: (2, 2),
-            5: (3, 2), 6: (3, 2), 7: (3, 3), 8: (3, 3),
-            9: (3, 3),
-        }
-        cols, rows = grid.get(n, (3, 3))
-        cell = (960, 540) if cols <= 2 else (640, 360)
-
-    try:
-        font = ImageFont.load_default(size=30)
-    except Exception:
-        font = ImageFont.load_default()
-
-    outdir = Path(outdir)
-    outdir.mkdir(parents=True, exist_ok=True)
-    per = cols * rows
-    sheets = []
-    pages_meta = []
-    bg = (18, 18, 20)
-    pad_x, pad_y, margin = 10, 6, 6
-    for gi in range(0, len(frames), per):
-        group = frames[gi:gi + per]
-        page_cols = min(cols, len(group))
-        page_rows = max(1, math.ceil(len(group) / page_cols))
-        sheet = Image.new("RGB", (cell[0] * page_cols, cell[1] * page_rows), bg)
-        draw = ImageDraw.Draw(sheet)
-        for idx, (t, path) in enumerate(group):
-            try:
-                with Image.open(path) as im:
-                    tile = ImageOps.pad(
-                        im.convert("RGB"),
-                        cell,
-                        method=Image.Resampling.LANCZOS,
-                        color=bg,
-                    )
-            except Exception:
-                continue
-            x, y = (idx % page_cols) * cell[0], (idx // page_cols) * cell[1]
-            sheet.paste(tile, (x, y))
-            if label_mode == "index":
-                label = "#%02d" % (gi + idx + 1)
-            elif use_hours:
-                label = bc.format_ts_label(t, include_decimal=False, force_hours=True)
-            else:
-                label = "%02d:%04.1f" % (int(t) // 60, t - (int(t) // 60) * 60)
-            l_bb, t_bb, r_bb, b_bb = draw.textbbox((0, 0), label, font=font)
-            tw, th = r_bb - l_bb, b_bb - t_bb
-            bx1 = x + cell[0] - margin
-            by1 = y + cell[1] - margin
-            bx0 = bx1 - (tw + pad_x * 2)
-            by0 = by1 - (th + pad_y * 2)
-            draw.rectangle([bx0, by0, bx1, by1], fill=(0, 0, 0))
-            draw.text((bx0 + pad_x - l_bb, by0 + pad_y - t_bb), label, font=font, fill=(255, 255, 255))
-            tile.close()
-        out = outdir / ("%s_%02d.jpg" % (prefix, len(sheets) + 1))
-        sheet.save(out, quality=88)
-        sheet.close()
-        sheets.append(str(out))
-        pages_meta.append({
-            "file": str(out),
-            "name": out.name,
-            "count": len(group),
-            "start": round(float(group[0][0]), 2),
-            "end": round(float(group[-1][0]), 2),
-        })
-
-    sheet_meta = {
-        "orientation": "portrait" if is_portrait else "landscape",
-        "cols": cols,
-        "rows": rows,
-        "cell": list(cell),
-        "pages": pages_meta,
-    }
-    return sheets, sheet_meta
-
-
-def detect_bottom_hard_subs_from_arrays(frames_rgb, is_portrait: bool = False) -> dict:
-    """Detect whether frames contain changing bottom burned-in subtitles without OCR."""
-    if not frames_rgb:
-        return {"detected": False, "samples": 0}
-
-    if is_portrait:
-        y0_r, y1_r, x0_r, x1_r = 0.64, 0.88, 0.08, 0.92
-    else:
-        y0_r, y1_r, x0_r, x1_r = 0.78, 0.96, 0.12, 0.88
-
-    dx_list, dy_list, row_peaks, strip_diffs = [], [], [], []
-    prev_strip = None
-    for frame in frames_rgb:
-        arr = np.asarray(frame)
-        if arr.ndim == 3 and arr.shape[2] >= 3:
-            gray = (
-                0.299 * arr[:, :, 0].astype(np.float32)
-                + 0.587 * arr[:, :, 1].astype(np.float32)
-                + 0.114 * arr[:, :, 2].astype(np.float32)
-            )
-        elif arr.ndim == 2:
-            gray = arr.astype(np.float32)
-        else:
-            continue
-
-        h, w = gray.shape
-        y0, y1 = max(0, int(h * y0_r)), min(h, int(h * y1_r))
-        x0, x1 = max(0, int(w * x0_r)), min(w, int(w * x1_r))
-        if y1 <= y0 + 1 or x1 <= x0 + 1:
-            continue
-        strip = gray[y0:y1, x0:x1]
-        dx = np.abs(np.diff(strip, axis=1)) > 28.0
-        dy = np.abs(np.diff(strip, axis=0)) > 28.0
-        dx_list.append(float(dx.mean()))
-        dy_list.append(float(dy.mean()))
-        row_peaks.append(float(dx.mean(axis=1).max()))
-        if prev_strip is not None and prev_strip.shape == strip.shape:
-            strip_diffs.append(float(np.abs(strip - prev_strip).mean()))
-        prev_strip = strip
-
-    n = len(dx_list)
-    if n == 0:
-        return {"detected": False, "samples": 0}
-
-    med_dx = float(np.median(dx_list))
-    p75_dx = float(np.percentile(dx_list, 75))
-    med_dy = float(np.median(dy_list))
-    max_row_dx = float(np.median(row_peaks))
-    med_diff = float(np.median(strip_diffs)) if strip_diffs else 0.0
-    detected = bool(
-        n >= 3
-        and p75_dx >= 0.035
-        and med_dx >= 0.018
-        and med_dy >= 0.018
-        and max_row_dx >= 0.06
-        and med_diff >= 3.0
+    return sr.dedupe_frames(
+        frames, threshold=threshold, keep_at_least=keep_at_least,
+        max_keep=max_keep, window=window, log_fn=log,
     )
-    return {
-        "detected": detected,
-        "med_dx": round(med_dx, 4),
-        "p75_dx": round(p75_dx, 4),
-        "med_dy": round(med_dy, 4),
-        "max_row_dx": round(max_row_dx, 4),
-        "med_diff": round(med_diff, 2),
-        "samples": n,
-    }
 
 
 def detect_bottom_hard_subs(video_path, duration: float = 0.0, num_samples: int = 12) -> dict:
-    """Sample a few low-res frames from local video to detect bottom burned-in subtitles."""
-    try:
-        meta = probe(video_path) or {}
-        w = int(meta.get("width") or 640)
-        h = int(meta.get("height") or 360)
-        dur = float(duration or meta.get("duration") or 60.0)
-        is_portrait = bool(h > w and w > 0)
-        if w > 0 and h > 0:
-            scale = 360.0 / float(min(w, h))
-            nw = max(16, int(round(w * scale)) // 2 * 2)
-            nh = max(16, int(round(h * scale)) // 2 * 2)
-        else:
-            nw, nh = 640, 360
-
-        fps = max(0.05, min(0.5, float(num_samples) / max(dur, 10.0)))
-        cmd = [
-            "ffmpeg", "-v", "error", "-i", str(video_path),
-            "-vf", f"fps={fps:.4f},scale={nw}:{nh}",
-            "-frames:v", str(int(num_samples)),
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-        ]
-        r = subprocess.run(cmd, capture_output=True, timeout=45)
-        raw = r.stdout or b""
-        frame_bytes = nw * nh * 3
-        if frame_bytes <= 0 or len(raw) < frame_bytes:
-            return {"detected": False, "samples": 0}
-        count = min(int(num_samples), len(raw) // frame_bytes)
-        frames_rgb = [
-            np.frombuffer(raw[i * frame_bytes:(i + 1) * frame_bytes], dtype=np.uint8).reshape((nh, nw, 3))
-            for i in range(count)
-        ]
-        return detect_bottom_hard_subs_from_arrays(frames_rgb, is_portrait=is_portrait)
-    except Exception as e:
-        return {"detected": False, "samples": 0, "error": str(e)[:120]}
+    return sr.detect_bottom_hard_subs(video_path, duration=duration, num_samples=num_samples, probe_fn=probe)
 
 
 def select_subtitle_strip_times(duration: float, segments=None, max_strips: int = 48):
-    """Select representative timestamps for bottom subtitle strips, capped at max_strips."""
-    max_n = max(1, int(max_strips))
-    dur = float(duration or 0.0)
-    pts = []
-    if segments:
-        for seg in segments:
-            f, to, txt = _seg_fields(seg)
-            if not txt:
-                continue
-            mid = round((f + to) / 2.0, 2) if to >= f else round(f, 2)
-            if pts and abs(mid - pts[-1]) < 1.5:
-                continue
-            pts.append(max(0.0, mid))
-        if len(pts) > max_n:
-            idx = np.linspace(0, len(pts) - 1, max_n).round().astype(int)
-            seen_i = set()
-            pts = [pts[int(i)] for i in idx if not (int(i) in seen_i or seen_i.add(int(i)))]
-        return pts
-
-    end = max(1.0, dur - 1.0) if dur > 2.0 else max(0.5, dur * 0.8)
-    step = max(2.5, end / float(max_n))
-    t = min(1.0, end * 0.5)
-    while t <= end + 1e-6 and len(pts) < max_n:
-        pts.append(round(t, 2))
-        t += step
-    return pts
-
-
-def render_subtitle_strip_sheets(
-    strip_items,
-    out_dir: Path,
-    rows_per_sheet: int = 16,
-    max_sheets: int = 3,
-    strip_width: int = 960,
-):
-    """Stack (timestamp, PIL.Image) subtitle strips vertically with timestamp rail; shrink trailing page."""
-    from PIL import Image, ImageDraw, ImageFont
-
-    cap = max(1, int(rows_per_sheet)) * max(1, int(max_sheets))
-    items = list(strip_items or [])[:cap]
-    if not items:
-        return [], {
-            "sheets": 0,
-            "strips": 0,
-            "rows_per_sheet": rows_per_sheet,
-            "max_sheets": max_sheets,
-        }
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        font = ImageFont.load_default(size=22)
-    except Exception:
-        font = ImageFont.load_default()
-    label_w = 92
-    gap_px = 2
-    sheets = []
-
-    for start_i in range(0, len(items), rows_per_sheet):
-        chunk = items[start_i:start_i + rows_per_sheet]
-        resized = []
-        total_h = gap_px * max(0, len(chunk) - 1)
-        for t, im in chunk:
-            iw, ih = im.size
-            if iw <= 0 or ih <= 0:
-                continue
-            nh = max(24, int(round(ih * (strip_width / float(iw)))))
-            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-            tile = im.convert("RGB").resize((strip_width, nh), resample)
-            resized.append((t, tile, nh))
-            total_h += nh
-        if not resized:
-            continue
-
-        canvas = Image.new("RGB", (label_w + strip_width, total_h), (24, 28, 38))
-        draw = ImageDraw.Draw(canvas)
-        y = 0
-        for row_idx, (t, tile, nh) in enumerate(resized):
-            draw.rectangle([0, y, label_w - 1, y + nh - 1], fill=(20, 24, 33))
-            label = "%02d:%02d" % (int(t) // 60, int(t) % 60)
-            l_bb, t_bb, r_bb, b_bb = draw.textbbox((0, 0), label, font=font)
-            tw, th = r_bb - l_bb, b_bb - t_bb
-            tx = max(4, (label_w - tw) // 2 - l_bb)
-            ty = y + max(2, (nh - th) // 2 - t_bb)
-            draw.text((tx, ty), label, font=font, fill=(240, 244, 248))
-            canvas.paste(tile, (label_w, y))
-            tile.close()
-            y += nh
-            if row_idx < len(resized) - 1:
-                draw.rectangle([0, y, label_w + strip_width - 1, y + gap_px - 1], fill=(70, 75, 85))
-                y += gap_px
-
-        out_p = out_dir / f"sub_strip_{len(sheets) + 1:02d}.jpg"
-        canvas.save(str(out_p), quality=88)
-        canvas.close()
-        sheets.append(str(out_p))
-
-    return sheets, {
-        "sheets": len(sheets),
-        "strips": len(items),
-        "rows_per_sheet": rows_per_sheet,
-        "max_sheets": max_sheets,
-    }
+    return sr.select_subtitle_strip_times(duration, segments=segments, max_strips=max_strips, seg_fields_fn=_seg_fields)
 
 
 def build_subtitle_strip_sheets(
@@ -1334,103 +802,11 @@ def build_subtitle_strip_sheets(
     rows_per_sheet: int = 16,
     max_sheets: int = 3,
 ):
-    """Extract bottom subtitle strips from local low-res video in a single sequential pass."""
-    from PIL import Image
-
-    cap = max(1, int(rows_per_sheet)) * max(1, int(max_sheets))
-    targets = select_subtitle_strip_times(duration, segments=segments, max_strips=cap)
-    if not targets:
-        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
-
-    meta = probe(video_path) or {}
-    w = int(meta.get("width") or 640)
-    h = int(meta.get("height") or 360)
-    is_portrait = bool(h > w and w > 0)
-    if w > 0 and h > 0:
-        scale = 360.0 / float(min(w, h))
-        nw = max(16, int(round(w * scale)) // 2 * 2)
-        nh = max(16, int(round(h * scale)) // 2 * 2)
-    else:
-        nw, nh = 640, 360
-
-    if is_portrait:
-        cy = int(nh * 0.65)
-        ch = max(16, int(nh * 0.23) // 2 * 2)
-    else:
-        cy = int(nh * 0.78)
-        ch = max(16, int(nh * 0.20) // 2 * 2)
-    ch = min(ch, nh - cy)
-    cw = nw
-    sample_fps = 1.0
-    frame_bytes = cw * ch * 3
-    if frame_bytes <= 0:
-        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
-
-    target_idxs = [max(0, int(round(ts * sample_fps))) for ts in targets]
-    needed_idxs = set(target_idxs)
-    max_needed_idx = max(needed_idxs)
-    cmd = [
-        "ffmpeg", "-v", "error", "-i", str(video_path),
-        "-vf", f"fps={sample_fps:.2f},scale={nw}:{nh},crop={cw}:{ch}:0:{cy}",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-    ]
-    kept_frames = {}
-    last_arr = None
-    frame_idx = 0
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    try:
-        while True:
-            buf = p.stdout.read(frame_bytes)
-            if len(buf) < frame_bytes:
-                break
-            arr_cur = np.frombuffer(buf, dtype=np.uint8).reshape((ch, cw, 3))
-            if frame_idx in needed_idxs:
-                kept_frames[frame_idx] = arr_cur.copy()
-            last_arr = arr_cur.copy()
-            frame_idx += 1
-            if frame_idx > max_needed_idx:
-                break
-    finally:
-        if p.stdout:
-            try:
-                p.stdout.close()
-            except Exception:
-                pass
-        if p.poll() is None:
-            try:
-                p.terminate()
-            except Exception:
-                pass
-        p.wait()
-
-    if not kept_frames and last_arr is None:
-        return [], {"sheets": 0, "strips": 0, "rows_per_sheet": rows_per_sheet, "max_sheets": max_sheets}
-
-    strip_items = []
-    prev_arr = None
-    for ts, idx in zip(targets, target_idxs):
-        arr = kept_frames.get(idx, last_arr)
-        if arr is None:
-            continue
-        if not segments and prev_arr is not None:
-            if float(np.abs(arr.astype(np.float32) - prev_arr.astype(np.float32)).mean()) < 2.5:
-                continue
-        prev_arr = arr
-        strip_items.append((ts, Image.fromarray(arr)))
-
-    try:
-        return render_subtitle_strip_sheets(
-            strip_items,
-            out_dir,
-            rows_per_sheet=rows_per_sheet,
-            max_sheets=max_sheets,
-        )
-    finally:
-        for _, im in strip_items:
-            try:
-                im.close()
-            except Exception:
-                pass
+    return sr.build_subtitle_strip_sheets(
+        video_path, duration, out_dir, segments=segments,
+        rows_per_sheet=rows_per_sheet, max_sheets=max_sheets,
+        probe_fn=probe, seg_fields_fn=_seg_fields,
+    )
 
 
 # ---------- Main Pipeline ----------
@@ -1455,6 +831,8 @@ def process(
     subtitle_strip="off",
     subtitle_segments=None,
     max_strip_sheets=3,
+    extra_cue_times=None,
+    focus_time=None,
 ):
     tmpdir = None
     outroot = Path(outroot)
@@ -1470,6 +848,9 @@ def process(
             url_meta=url_meta,
         )
         name = media.name
+
+        if media.media_kind == "audio":
+            raise RuntimeError("输入为纯音频文件（无视频画面流），请改用 video_digest.py 处理（可选 --whisper 转录）")
 
         if media.media_kind == "images":
             meta = {"width": media.width, "height": media.height, "fps": 0.0, "duration": 0.0}
@@ -1552,7 +933,31 @@ def process(
         eff_max = effective_max_frames(meta["duration"], max_frames=max_frames, default_max=default_max_frames)
         eff_gap = effective_min_gap(meta["duration"], min_gap=min_gap, max_frames=eff_max)
         cue_times = bc.extract_visual_cue_times(subtitle_segments) if subtitle_segments else []
-        cue_note = f"，视觉指向加权 {len(cue_times)} 处" if cue_times else ""
+        if extra_cue_times:
+            merged_cues = sorted(
+                float(x) for x in [*cue_times, *extra_cue_times]
+                if x is not None and float(x) >= 0.0
+            )
+            dedup_cues = []
+            for ct in merged_cues:
+                if not dedup_cues or (ct - dedup_cues[-1]) >= 3.0:
+                    dedup_cues.append(round(ct, 2))
+            cue_times = dedup_cues
+
+        eff_focus = focus_time
+        if eff_focus is None and is_url(src):
+            eff_focus = bc.parse_url_start_time(src)
+        dur_ref = float(media.duration or meta.get("duration") or 0.0)
+        valid_focus = (
+            round(float(eff_focus), 2)
+            if (eff_focus is not None and 0.0 < float(eff_focus) and (dur_ref <= 0.0 or float(eff_focus) <= dur_ref))
+            else None
+        )
+        eff_must = list(must_include or [])
+        if valid_focus is not None:
+            eff_must.append(valid_focus)
+
+        cue_note = f"，视觉指向/高能加权 {len(cue_times)} 处" if cue_times else ""
         log(f"      类型：{kind}（整幅变化占比 {avg_area:.0%}）"
             f" → 预算 {eff_max} 帧，覆盖比 {cover_ratio:.0%}，最小间隔 {eff_gap:.1f}s{cue_note}")
 
@@ -1560,7 +965,7 @@ def process(
             scores, times, pct=pct, max_frames=eff_max,
             min_gap=eff_gap, duration=meta["duration"],
             cover_ratio=cover_ratio, sample_fps=eff_fps,
-            snap_stable=snap_stable, must_include=must_include,
+            snap_stable=snap_stable, must_include=eff_must,
             cue_times=cue_times,
         )
         points = [round(float(t), 3) for t in points]
@@ -1642,6 +1047,7 @@ def process(
                 "pct": pct, "sample_fps": eff_fps, "snap_stable": snap_stable,
             },
             "points": points,
+            "focus_time": valid_focus,
             "contact_sheets": sheets,
             "sheet_layout": sheet_meta,
             "subtitle_strips": subtitle_strips,
@@ -1699,84 +1105,7 @@ def parse_timestamps(spec: str):
     return sorted(set(vals))
 
 
-_CROP_PRESETS = {
-    "bottom": (0.0, 0.72, 1.0, 0.28),
-    "top": (0.0, 0.0, 1.0, 0.28),
-    "center": (0.15, 0.15, 0.70, 0.70),
-    "left": (0.0, 0.0, 0.50, 1.0),
-    "right": (0.50, 0.0, 0.50, 1.0),
-}
-
-
-def parse_crop_spec(spec: str):
-    """Parse --crop preset (bottom/top/center/left/right) or normalized/pixel x,y,w,h."""
-    s = str(spec or "").strip()
-    if not s:
-        raise ValueError("未提供有效的 --crop 区域")
-    key = s.lower()
-    if key in _CROP_PRESETS:
-        x, y, w, h = _CROP_PRESETS[key]
-        return ("ratio", x, y, w, h, key)
-
-    parts = [p.strip() for p in re.split(r"[,，\s]+", s) if p.strip()]
-    if len(parts) != 4:
-        raise ValueError(f"无法解析 --crop 参数: {spec}（支持 bottom/top/center/left/right 或 x,y,w,h）")
-    try:
-        x, y, w, h = [float(p) for p in parts]
-    except ValueError:
-        raise ValueError(f"无法解析 --crop 数值: {spec}")
-    if any(math.isnan(v) or math.isinf(v) for v in (x, y, w, h)):
-        raise ValueError(f"--crop 包含无效数值: {spec}")
-    if x < 0 or y < 0 or w <= 0 or h <= 0:
-        raise ValueError(f"--crop 坐标须非负且宽高须大于 0: {spec}")
-
-    if max(x, y, w, h) <= 1.0 and x + w <= 1.001 and y + h <= 1.001:
-        return ("ratio", x, y, w, h, "crop")
-    if w < 1 or h < 1:
-        raise ValueError(f"像素模式 --crop 宽高须至少为 1: {spec}")
-    return ("px", x, y, w, h, "crop")
-
-
-def crop_frame_file(img_path, crop_parsed, crops_dir: Path) -> str:
-    """Crop a region from img_path using Pillow and upscale small strips for readability."""
-    from PIL import Image
-
-    mode, x, y, w, h, tag = crop_parsed
-    crops_dir = Path(crops_dir)
-    crops_dir.mkdir(parents=True, exist_ok=True)
-    src_p = Path(img_path)
-    out_p = crops_dir / f"{src_p.stem}_{tag}.jpg"
-
-    with Image.open(src_p) as im:
-        iw, ih = im.size
-        if mode == "ratio":
-            left = int(round(x * iw))
-            top = int(round(y * ih))
-            right = int(round((x + w) * iw))
-            bottom = int(round((y + h) * ih))
-        else:
-            left = int(round(x))
-            top = int(round(y))
-            right = int(round(x + w))
-            bottom = int(round(y + h))
-
-        left = max(0, min(left, max(0, iw - 1)))
-        top = max(0, min(top, max(0, ih - 1)))
-        right = max(left + 1, min(right, iw))
-        bottom = max(top + 1, min(bottom, ih))
-
-        cropped = im.crop((left, top, right, bottom)).convert("RGB")
-        cw, ch = cropped.size
-        if ch < 360 and cw < 1200 and max(cw, ch) > 0:
-            scale = min(2.0, 1920.0 / float(max(cw, ch)))
-            if scale > 1.05:
-                resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
-                cropped = cropped.resize(
-                    (max(1, int(round(cw * scale))), max(1, int(round(ch * scale)))),
-                    resample,
-                )
-        cropped.save(str(out_p), quality=92)
-    return str(out_p)
+# Crop helpers delegated to sheet_renderer.py (re-exported above)
 
 
 def expand_with_pad(points, pad_sec: float = 0.0, duration: float = 0.0):
@@ -1802,7 +1131,17 @@ def expand_with_pad(points, pad_sec: float = 0.0, duration: float = 0.0):
     return sorted(set(expanded))
 
 
-def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=None, pad=0.0, crop_spec=None):
+def grab_at(
+    src,
+    outroot,
+    timestamps,
+    gap=0.5,
+    name_override=None,
+    bili_view=None,
+    pad=0.0,
+    crop_spec=None,
+    make_sheet="auto",
+):
     """按指定时间点直接补抽原尺寸帧（跳过 360p 探路流与全片扫描，不覆盖现有 meta.json/sheets）。"""
     crop_parsed = parse_crop_spec(crop_spec) if crop_spec else None
     points = sorted(set(round(float(t), 3) for t in (timestamps or [])))
@@ -1823,6 +1162,8 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
         media = ms.resolve_media(src, ops, name_override=name_override, bili_view=bili_view, for_spot=True)
         if media.media_kind == "images":
             raise RuntimeError("该抖音链接为图文作品，无需按时间点补抽视频帧")
+        if media.media_kind == "audio":
+            raise RuntimeError("输入为纯音频文件（无视频画面流），请改用 video_digest.py 处理（可选 --whisper 转录）")
         name = media.name
         if media.kind == "url":
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_at_"))
@@ -1856,6 +1197,16 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
                 crops.append(cp)
             frame_items.append(item)
 
+        sheets = []
+        sheet_meta = {}
+        sheet_mode = str(make_sheet or "auto").strip().lower()
+        should_sheet = (sheet_mode == "on" and len(frames) >= 1) or (sheet_mode == "auto" and len(frames) >= 4)
+        if should_sheet:
+            at_tag = f"{_fmt_range_tag(frames[0][0])}_{_fmt_range_tag(frames[-1][0])}"
+            sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", prefix=f"at_{at_tag}")
+            if sheets:
+                log(f"      已生成定点联系表 {len(sheets)} 张 → {sheets[0]}")
+
         log(f"      完成: {len(frames)} 帧 → {outdir / 'frames'}")
         return {
             "name": name,
@@ -1863,6 +1214,8 @@ def grab_at(src, outroot, timestamps, gap=0.5, name_override=None, bili_view=Non
             "points": points,
             "frames": frame_items,
             "crops": crops,
+            "contact_sheets": sheets,
+            "sheet_layout": sheet_meta,
             "duration": real_dur,
         }
     finally:
@@ -2052,7 +1405,12 @@ def find_and_grab(
     meta = json.loads((archive_dir / "meta.json").read_text(encoding="utf-8"))
     info = meta.get("info") if isinstance(meta.get("info"), dict) else {}
     segments = info.get("segments") or meta.get("segments") or []
-    if not segments:
+    chapters_pool = [
+        (ch, "chapter") for ch in (info.get("chapters") or meta.get("chapters") or []) if isinstance(ch, dict)
+    ] + [
+        (ch, "comment_timeline") for ch in (info.get("comment_timeline") or meta.get("comment_timeline") or []) if isinstance(ch, dict)
+    ]
+    if not segments and not chapters_pool:
         raise RuntimeError(f"档案中缺少带时间轴的字幕 segments: {archive_dir}")
 
     existing = _collect_existing_frames(archive_dir, meta)
@@ -2062,7 +1420,25 @@ def find_and_grab(
     unmatched = []
     target_pool = []
     for term in terms:
-        hits = _match_segments_for_term(segments, term, max_hits=max_per_term)
+        hits = _match_segments_for_term(segments, term, max_hits=max_per_term) if segments else []
+        if not hits and chapters_pool:
+            q_norm = _norm_sub_text(term)
+            ch_hits = []
+            for ch, ch_src in chapters_pool:
+                ch_title = str(ch.get("title") or ch.get("content") or "").strip()
+                if ch_title and q_norm in _norm_sub_text(ch_title):
+                    st_t = round(float(ch.get("from") or 0.0), 2)
+                    en_t = round(float(ch.get("to") or st_t), 2)
+                    ch_hits.append({
+                        "start": st_t,
+                        "end": en_t,
+                        "t": st_t,
+                        "text": ch_title,
+                        "source": ch_src,
+                    })
+                    if len(ch_hits) >= max_per_term:
+                        break
+            hits = ch_hits
         if not hits:
             unmatched.append(term)
             continue
@@ -2149,6 +1525,7 @@ def find_and_grab(
                 "segment_start": h["start"],
                 "segment_end": h["end"],
                 "segment_text": h["text"],
+                "source": h.get("source") or "subtitle",
                 "frames": frames_out,
             })
 
@@ -2269,6 +1646,8 @@ def drill_range(
         )
         if media.media_kind == "images":
             raise RuntimeError("该抖音链接为图文作品，无需按时间区间下钻")
+        if media.media_kind == "audio":
+            raise RuntimeError("输入为纯音频文件（无视频画面流），无需按时间区间下钻")
         name = media.name
         if media.kind == "url":
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_rng_"))
@@ -2439,6 +1818,8 @@ def main():
     ap.add_argument("--range", dest="time_range", default=None, help="按时间区间局部高密度下钻（如 35:00-55:00），免重下整片并输出独立区间联系表")
     ap.add_argument("--pad", type=float, default=0.0, help="配合 --at 或 --find，在目标时刻前后扩展 ±N 秒包络帧")
     ap.add_argument("--crop", default=None, help="配合 --at / --find / --range 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
+    ap.add_argument("--sheet", choices=["auto", "on", "off"], default="auto", help="配合 --at 拼联系表模式（auto: >=4 张自动拼；on/off 显式开关）")
+    ap.add_argument("--no-sheet", action="store_true", help="配合 --at 关闭自动联系表拼图")
     ap.add_argument("--subtitle-strip", choices=["auto", "on", "off"], default="off", help="底部硬字幕条带拼图模式（auto/on/off）")
     ap.add_argument("--no-subtitle-strip", action="store_true", help="关闭底部硬字幕条带拼图")
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐（直接取变化峰值）")
@@ -2495,7 +1876,8 @@ def main():
                 ts = parse_timestamps(a.at)
             except ValueError as e:
                 raise RuntimeError(str(e))
-            res = grab_at(src, out_root, ts, gap=a.gap, pad=a.pad, crop_spec=a.crop)
+            sheet_mode = "off" if a.no_sheet else a.sheet
+            res = grab_at(src, out_root, ts, gap=a.gap, pad=a.pad, crop_spec=a.crop, make_sheet=sheet_mode)
             if a.json:
                 print(json.dumps({
                     "ok": True,
@@ -2505,6 +1887,8 @@ def main():
                     "points": res["points"],
                     "frames": res["frames"],
                     "crops": res.get("crops") or [],
+                    "contact_sheets": res.get("contact_sheets") or [],
+                    "sheet_layout": res.get("sheet_layout") or {},
                     "frame_count": len(res["frames"]),
                     "duration": res["duration"],
                 }, ensure_ascii=False))
@@ -2538,6 +1922,7 @@ def main():
                 "hard_sub_detection": info.get("hard_sub_detection"),
                 "frame_count": len(rep_frames),
                 "points": info.get("points") or [],
+                "focus_time": info.get("focus_time"),
                 "video_kind": info.get("video_kind"),
                 "duration": (info.get("meta") or info.get("probe") or {}).get("duration"),
                 "skipped": bool(info.get("skipped")),
