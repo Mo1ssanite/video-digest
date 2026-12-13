@@ -377,6 +377,7 @@ class TestFindCropVerification(VideoDigestTestBase):
                  mock.patch("bili_common.get_chapters", return_value=[]), \
                  mock.patch("bili_common.get_official_summary", return_value=None), \
                  mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
                  mock.patch("video_scene_frames.process", side_effect=fake_proc_strip), \
                  mock.patch.object(sys, "argv", [
                      "video_digest.py", "https://www.bilibili.com/video/BV1st1234567",
@@ -750,6 +751,105 @@ class TestLongVideoOptimization(VideoDigestTestBase):
         static_cnt = sum(1 for p in pts_static if 150.0 <= p < 300.0)
         static_guard_cnt = sum(1 for p in pts_guard_only if 150.0 <= p < 300.0)
         self.assertEqual(static_cnt, static_guard_cnt, f"static window stole peaks: total={static_cnt}, guard={static_guard_cnt}")
+
+    def test_37_at_batch_auto_sheet_and_find_chapter_fallback(self):
+        from PIL import Image
+        src_mp4 = Path(self.tmp) / "at_demo.mp4"
+        src_mp4.write_bytes(b"mock")
+
+        def fake_grab(pts, outdir, **kw):
+            outdir = Path(outdir)
+            outdir.mkdir(parents=True, exist_ok=True)
+            out = []
+            for t in pts:
+                fp = outdir / f"f{t:08.2f}s.jpg"
+                Image.new("RGB", (320, 180), (40, 80, 120)).save(fp)
+                out.append((t, str(fp)))
+            return out
+
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value={"width": 320, "height": 180, "fps": 25.0, "duration": 60.0, "has_video": True, "media_kind": "video"}), \
+             mock.patch("video_scene_frames.grab_frames", side_effect=fake_grab):
+            r3 = vsf.grab_at(str(src_mp4), self.out_dir, [1.0, 5.0, 10.0], make_sheet="auto")
+            self.assertEqual(r3["contact_sheets"], [])
+            r4 = vsf.grab_at(str(src_mp4), self.out_dir, [1.0, 5.0, 10.0, 15.0], make_sheet="auto")
+            self.assertEqual(len(r4["contact_sheets"]), 1)
+            self.assertIn("at_", Path(r4["contact_sheets"][0]).name)
+            r_off = vsf.grab_at(str(src_mp4), self.out_dir, [1.0, 5.0, 10.0, 15.0], make_sheet="off")
+            self.assertEqual(r_off["contact_sheets"], [])
+
+        # --find falls back to chapters & comment_timeline when archive has no subtitle segments
+        arch = self.out_dir / "ch_arch"
+        (arch / "frames").mkdir(parents=True, exist_ok=True)
+        hit_jpg = arch / "frames" / "f00040.00s.jpg"
+        Image.new("RGB", (320, 180), (80, 120, 60)).save(hit_jpg)
+        (arch / "meta.json").write_text(
+            json.dumps({
+                "source": str(src_mp4),
+                "info": {
+                    "duration": 120.0,
+                    "segments": [],
+                    "chapters": [{"from": 40.0, "to": 80.0, "title": "性能对比测试"}],
+                    "comment_timeline": [{"from": 80.0, "to": 120.0, "title": "课代表总结"}],
+                },
+                "frames": [{"t": 40.0, "file": str(hit_jpg), "representative": True}],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        fres = vsf.find_and_grab(str(arch), self.out_dir, "性能对比")
+        self.assertEqual(len(fres["matches"]), 1)
+        self.assertEqual(fres["matches"][0]["source"], "chapter")
+        self.assertEqual(fres["reused_count"], 1)
+
+    def test_38_focus_time_and_danmaku_cues_in_pipeline(self):
+        # Verify render_md outputs focus_time, comment_timeline, danmaku_peaks and exact Lx-Ly line numbers
+        segs = [(i * 20.0, i * 20.0 + 18.0, f"第{i}段测试字幕内容" * 18) for i in range(65)]
+        transcript = "".join(s[2] for s in segs)
+        info = {
+            "kind": "bilibili",
+            "bvid": "BV1ft1234567",
+            "page": 1,
+            "part": "",
+            "total_pages": 1,
+            "url": "https://www.bilibili.com/video/BV1ft1234567",
+            "title": "焦点与弹幕测试",
+            "author": "UP测试",
+            "duration": 1300.0,
+            "focus_time": 125.0,
+            "collection": {"title": "系列合集", "total": 5, "episodes": []},
+            "desc": "简介",
+            "chapters": [],
+            "comment_timeline": [
+                {"from": 0.0, "to": 400.0, "title": "开场", "author": "课代表", "likes": 88},
+                {"from": 400.0, "to": 900.0, "title": "主体", "author": "课代表", "likes": 88},
+                {"from": 900.0, "to": 1300.0, "title": "结语", "author": "课代表", "likes": 88},
+            ],
+            "danmaku_peaks": [
+                {"t": 620.0, "start": 615.0, "end": 630.0, "count": 42, "ratio": 3.5, "samples": ["前方高能", "太强了"]}
+            ],
+            "comments": [],
+            "sub_src": "AI字幕",
+            "lan": "ai-zh",
+            "transcript": transcript,
+            "segments": segs,
+            "contact_sheets": [],
+            "sheet_layout": {},
+        }
+        md = vd.render_md(info, [], [])
+        self.assertIn("链接焦点时间", md)
+        self.assertIn("系列合集", md)
+        self.assertIn("评论区时间轴", md)
+        self.assertIn("弹幕高能时段", md)
+        self.assertIn("前方高能", md)
+
+        md_lines = md.splitlines()
+        self.assertTrue(len(info["sections"]) >= 2)
+        for sec in info["sections"]:
+            l0, l1 = sec["line_start"], sec["line_end"]
+            self.assertIsNotNone(l0)
+            self.assertGreaterEqual(l1, l0)
+            self.assertTrue(md_lines[l0 - 1].startswith("["), f"L{l0} expected timestamp line, got: {md_lines[l0 - 1]!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

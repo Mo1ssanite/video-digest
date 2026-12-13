@@ -26,6 +26,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
+import zlib
 
 try:
     import msvcrt
@@ -433,8 +435,95 @@ def normalize_frames(frames, representative_only=True):
     return out
 
 
-def parse_bili_ref(src):
-    """Extract (bvid, page) from a Bilibili URL or BV string; resolves b23.tv redirects."""
+_HUMAN_TIME_RE = re.compile(
+    r"^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s?)?$",
+    re.I,
+)
+
+
+def _parse_human_time_param(val):
+    """Parse URL timestamp values like '123', '123.5', '123s', '2m10s', '1h2m3s', '02:10', '1:02:10'."""
+    s = str(val or "").strip()
+    if not s or s.startswith("-"):
+        return None
+    if ":" in s:
+        parts = s.split(":")
+        if len(parts) not in (2, 3):
+            return None
+        try:
+            nums = [float(p) for p in parts]
+        except ValueError:
+            return None
+        if any(math.isnan(x) or math.isinf(x) or x < 0 for x in nums):
+            return None
+        if len(nums) == 2:
+            m, sec_p = nums
+            if sec_p >= 60:
+                return None
+            total = m * 60.0 + sec_p
+        else:
+            h, m, sec_p = nums
+            if m >= 60 or sec_p >= 60:
+                return None
+            total = h * 3600.0 + m * 60.0 + sec_p
+    else:
+        if re.match(r"^\d+(?:\.\d+)?$", s):
+            try:
+                total = float(s)
+            except ValueError:
+                return None
+        else:
+            m = _HUMAN_TIME_RE.match(s)
+            if not m or not any(m.groups()):
+                return None
+            h = float(m.group(1) or 0.0)
+            mi = float(m.group(2) or 0.0)
+            sc = float(m.group(3) or 0.0)
+            total = h * 3600.0 + mi * 60.0 + sc
+    if math.isnan(total) or math.isinf(total) or total <= 0.0 or total > 259200.0:
+        return None
+    return round(total, 2)
+
+
+def parse_url_start_time(src):
+    """Extract optional start/focus timestamp (seconds) from URL query or fragment."""
+    s = extract_source(src)
+    if not is_url(s):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(s)
+        qs = urllib.parse.parse_qs(parsed.query)
+    except Exception:
+        return None
+
+    for key in ("t", "start", "time_continue"):
+        raw_vals = qs.get(key)
+        if raw_vals:
+            val = _parse_human_time_param(raw_vals[0])
+            if val is not None:
+                return val
+
+    sp_vals = qs.get("start_progress")
+    if sp_vals:
+        try:
+            ms_val = float(sp_vals[0])
+            if not (math.isnan(ms_val) or math.isinf(ms_val)) and 0.0 < ms_val <= 259200000.0:
+                return round(ms_val / 1000.0, 2)
+        except (TypeError, ValueError):
+            pass
+
+    frag = (parsed.fragment or "").strip()
+    if frag:
+        m_f = re.search(r"(?:^|&)t=([^&#]+)", frag, re.I)
+        if m_f:
+            val = _parse_human_time_param(m_f.group(1))
+            if val is not None:
+                return val
+    return None
+
+
+def parse_bili_ref_full(src):
+    """Extract (bvid, page, start_time) from a Bilibili URL or BV string; resolves b23.tv redirects."""
     s = extract_source(src)
     if "b23.tv" in s.lower():
         try:
@@ -454,7 +543,132 @@ def parse_bili_ref(src):
             page = int(raw_p)
     except Exception:
         page = 1
+    start_time = parse_url_start_time(s) if is_url(s) else None
+    return bvid, page, start_time
+
+
+def parse_bili_ref(src):
+    """Extract (bvid, page) from a Bilibili URL or BV string; resolves b23.tv redirects."""
+    bvid, page, _ = parse_bili_ref_full(src)
     return bvid, page
+
+
+def parse_bili_collection_ref(src):
+    """Parse Bilibili collection/season URLs -> (mid, season_id) or (None, None)."""
+    s = extract_source(src)
+    if not is_url(s) or not is_bili(s):
+        return None, None
+    try:
+        parsed = urllib.parse.urlparse(s)
+        host = (parsed.netloc or "").lower()
+        path = parsed.path or ""
+        qs = urllib.parse.parse_qs(parsed.query)
+    except Exception:
+        return None, None
+
+    if "space.bilibili.com" in host:
+        m_cd = re.match(r"^/(\d+)/channel/collectiondetail/?$", path, re.I)
+        if m_cd:
+            sid = (qs.get("sid") or [""])[0].strip()
+            if sid.isdigit():
+                return m_cd.group(1), sid
+        m_ls = re.match(r"^/(\d+)/lists/(\d+)/?$", path, re.I)
+        if m_ls:
+            return m_ls.group(1), m_ls.group(2)
+    m_list = re.match(r"^/list/(\d+)/?$", path, re.I)
+    if m_list and "bilibili.com" in host:
+        sid = (qs.get("sid") or [""])[0].strip()
+        if sid.isdigit():
+            return m_list.group(1), sid
+    return None, None
+
+
+def extract_bili_season_from_view(view):
+    """Extract Bilibili collection/season info embedded in a video view response (zero extra API)."""
+    us = (view or {}).get("ugc_season")
+    if not isinstance(us, dict):
+        return None
+    season_id = str(us.get("id") or "").strip()
+    mid = str(us.get("mid") or ((view or {}).get("owner") or {}).get("mid") or "").strip()
+    title = str(us.get("title") or "").strip()
+    episodes = []
+    idx = 0
+    for sec in (us.get("sections") or []):
+        if not isinstance(sec, dict):
+            continue
+        for ep in (sec.get("episodes") or []):
+            if not isinstance(ep, dict):
+                continue
+            bvid = str(ep.get("bvid") or "").strip()
+            if not bvid:
+                continue
+            idx += 1
+            arc = ep.get("arc") if isinstance(ep.get("arc"), dict) else {}
+            ep_title = str(ep.get("title") or arc.get("title") or f"第{idx}集").strip()
+            ep_dur = float(arc.get("duration") or (ep.get("page") or {}).get("duration") or 0.0)
+            episodes.append({
+                "page": idx,
+                "bvid": bvid,
+                "part": ep_title,
+                "duration": ep_dur,
+                "url": f"https://www.bilibili.com/video/{bvid}",
+            })
+    total = int(us.get("ep_count") or len(episodes))
+    if not season_id and not episodes:
+        return None
+    return {
+        "season_id": season_id,
+        "mid": mid,
+        "title": title or "B站合集",
+        "total": total,
+        "episodes": episodes,
+    }
+
+
+def get_bili_season_list(mid, season_id, cookie="", max_items=100):
+    """Fetch public Bilibili season/collection archive list."""
+    if not mid or not season_id:
+        raise BiliError("缺少合集 mid 或 season_id")
+    ps = max(1, min(100, int(max_items or 100)))
+    d = api(
+        f"https://api.bilibili.com/x/polymer/web-space/seasons_archives_list"
+        f"?mid={mid}&season_id={season_id}&sort_reverse=false&page_num=1&page_size={ps}",
+        cookie=cookie,
+        retries=1,
+        timeout=15,
+    )
+    if not isinstance(d, dict) or d.get("code") != 0:
+        reason = (d or {}).get("message") or (d or {}).get("_err") or "获取合集失败"
+        raise BiliError(f"获取 B 站合集失败（{reason}）: mid={mid}, sid={season_id}")
+    data = d.get("data") or {}
+    meta = data.get("meta") or {}
+    archives = data.get("archives") or []
+    pages = []
+    total_dur = 0.0
+    for idx, arc in enumerate(archives, 1):
+        if not isinstance(arc, dict):
+            continue
+        bvid = str(arc.get("bvid") or "").strip()
+        dur = float(arc.get("duration") or 0.0)
+        total_dur += dur
+        pages.append({
+            "page": idx,
+            "bvid": bvid,
+            "part": str(arc.get("title") or bvid or f"#{idx}").strip(),
+            "duration": dur,
+            "url": f"https://www.bilibili.com/video/{bvid}" if bvid else "",
+        })
+    return {
+        "ok": True,
+        "mode": "list_pages",
+        "list_kind": "bili_season",
+        "mid": str(mid),
+        "season_id": str(season_id),
+        "title": str(meta.get("name") or meta.get("title") or "B站合集").strip(),
+        "total_pages": int(meta.get("total") or len(pages)),
+        "total_duration": round(total_dur, 1),
+        "pages": pages,
+    }
 
 
 def parse_bvid(src):
@@ -1411,7 +1625,7 @@ def get_official_summary(bvid, cid, up_mid, cookie=""):
         return None
 
 
-def get_top_comments(aid, cookie="", limit=5):
+def get_top_comments(aid, cookie="", limit=5, keep_raw=False):
     """Fetch pinned comment + top hot comments for errata, links, and TL;DRs."""
     if not aid:
         return []
@@ -1442,7 +1656,10 @@ def get_top_comments(aid, cookie="", limit=5):
                 return
             author = str(((item.get("member") or {}).get("uname")) or "").strip()
             likes = int(item.get("like") or 0)
-            out.append({"author": author, "likes": likes, "pinned": pinned, "text": text})
+            entry = {"author": author, "likes": likes, "pinned": pinned, "text": text}
+            if keep_raw:
+                entry["_raw_text"] = raw_msg[:4000]
+            out.append(entry)
 
         top = (data.get("upper") or {}).get("top")
         if top:
@@ -1458,6 +1675,258 @@ def get_top_comments(aid, cookie="", limit=5):
         return out
     except Exception:
         return []
+
+
+_TS_TOKEN_RE = re.compile(
+    r"(?<![\d:])(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?)(?:\s*[-~～–至到]\s*(\d{1,2}[:：]\d{2}(?:[:：]\d{2})?))?(?![\d:])"
+)
+
+
+def _ts_str_to_sec(tok: str):
+    parts = re.split(r"[:：]", str(tok or "").strip())
+    if len(parts) not in (2, 3):
+        return None
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        m, s = nums
+        if m < 0 or s < 0 or s >= 60:
+            return None
+        return float(m * 60 + s)
+    h, m, s = nums
+    if h < 0 or m < 0 or s < 0 or m >= 60 or s >= 60:
+        return None
+    return float(h * 3600 + m * 60 + s)
+
+
+def _lis_len(vals: list) -> int:
+    if not vals:
+        return 0
+    import bisect
+    tails = []
+    for v in vals:
+        pos = bisect.bisect_left(tails, v)
+        if pos == len(tails):
+            tails.append(v)
+        else:
+            tails[pos] = v
+    return len(tails)
+
+
+def _clean_timeline_title(raw: str) -> str:
+    s = re.sub(r"^[\s\-—–·•:：,，;；、/|【】\[\]()（）]+", "", str(raw or ""))
+    s = re.sub(r"[\s\-—–·•:：,，;；、/|]+$", "", s)
+    s = re.sub(r"\s+", " ", s).strip()
+    return s[:60]
+
+
+def extract_comment_timeline(comments, duration: float = 0.0) -> list:
+    """Conservatively extract a viewer-made chapter timeline from pinned/top comments."""
+    if not comments:
+        return []
+    dur = float(duration or 0.0)
+    candidates = []
+
+    for cm in comments:
+        if not isinstance(cm, dict):
+            continue
+        raw_text = str(cm.get("_raw_text") or cm.get("text") or "").strip()
+        if not raw_text:
+            continue
+        matches = list(_TS_TOKEN_RE.finditer(raw_text))
+        if len(matches) < 3:
+            continue
+
+        entries = []
+        for idx, m in enumerate(matches):
+            sec = _ts_str_to_sec(m.group(1))
+            if sec is None:
+                continue
+            if dur > 0.0 and sec >= dur:
+                continue
+            end_sec = _ts_str_to_sec(m.group(2)) if m.group(2) else None
+            seg_end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_text)
+            tail = raw_text[m.end():seg_end]
+            first_line = tail.splitlines()[0] if tail else ""
+            title = _clean_timeline_title(first_line)
+            # Require at least 2 meaningful word/CJK chars to avoid false matches like scores
+            if len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", title)) < 2:
+                continue
+            if entries and abs(sec - entries[-1]["from"]) < 3.0:
+                continue
+            entries.append({
+                "from": round(sec, 2),
+                "to": round(end_sec, 2) if (end_sec is not None and end_sec > sec) else 0.0,
+                "title": title,
+            })
+
+        if len(entries) < 3:
+            continue
+        times_seq = [e["from"] for e in entries]
+        if _lis_len(times_seq) < max(3, int(math.ceil(len(times_seq) * 0.8))):
+            continue
+
+        entries.sort(key=lambda x: x["from"])
+        for i in range(len(entries)):
+            if entries[i]["to"] <= entries[i]["from"]:
+                if i + 1 < len(entries):
+                    entries[i]["to"] = entries[i + 1]["from"]
+                elif dur > entries[i]["from"]:
+                    entries[i]["to"] = round(dur, 2)
+        candidates.append((
+            1 if cm.get("pinned") else 0,
+            len(entries),
+            int(cm.get("likes") or 0),
+            str(cm.get("author") or "").strip(),
+            int(cm.get("likes") or 0),
+            entries,
+        ))
+
+    if not candidates:
+        return []
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    _, _, _, author, likes, best = candidates[0]
+    return [
+        {
+            "from": e["from"],
+            "to": e["to"],
+            "title": e["title"],
+            "source": "comment",
+            "author": author,
+            "likes": likes,
+        }
+        for e in best
+    ]
+
+
+def _decompress_danmaku_bytes(data: bytes) -> str:
+    for wbits in (-zlib.MAX_WBITS, 16 + zlib.MAX_WBITS, zlib.MAX_WBITS):
+        try:
+            return zlib.decompress(data, wbits).decode("utf-8", errors="replace")
+        except Exception:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def fetch_danmaku(cid, cookie="", timeout=10) -> list:
+    """Fetch public Bilibili danmaku XML as [(time_sec, text), ...]; returns [] on any error."""
+    if not cid:
+        return []
+    urls = [
+        f"https://api.bilibili.com/x/v1/dm/list.so?oid={cid}",
+        f"https://comment.bilibili.com/{cid}.xml",
+    ]
+    headers = {"User-Agent": UA, "Referer": "https://www.bilibili.com/"}
+    if cookie:
+        headers["Cookie"] = cookie
+    for u in urls:
+        try:
+            req = urllib.request.Request(u, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            if not raw:
+                continue
+            xml_text = _decompress_danmaku_bytes(raw)
+            root = ET.fromstring(xml_text)
+            items = []
+            for d_el in root.findall("d"):
+                p_attr = d_el.attrib.get("p") or ""
+                if not p_attr:
+                    continue
+                try:
+                    t_sec = float(p_attr.split(",", 1)[0])
+                except ValueError:
+                    continue
+                txt = re.sub(r"\s+", " ", (d_el.text or "")).strip()
+                if txt and t_sec >= 0.0:
+                    items.append((t_sec, txt))
+            if items:
+                return items
+        except Exception:
+            continue
+    return []
+
+
+def detect_danmaku_peaks(danmaku, duration: float, max_peaks: int = 5) -> list:
+    """Detect high-energy danmaku density spikes with short representative sample phrases."""
+    dur = float(duration or 0.0)
+    if not danmaku or len(danmaku) < 20 or dur < 15.0:
+        return []
+
+    if dur <= 120.0:
+        bin_sec = 5.0
+    elif dur <= 600.0:
+        bin_sec = 10.0
+    elif dur <= 1800.0:
+        bin_sec = 15.0
+    else:
+        bin_sec = 20.0
+
+    n_bins = max(1, int(math.ceil(dur / bin_sec)))
+    bins = [[] for _ in range(n_bins)]
+    for t_sec, txt in danmaku:
+        if t_sec < 0.0 or t_sec > dur + 5.0:
+            continue
+        idx = min(n_bins - 1, max(0, int(t_sec // bin_sec)))
+        bins[idx].append((t_sec, txt))
+
+    start_bin = 1 if (dur > 30.0 and bin_sec >= 5.0 and n_bins > 2) else 0
+    counts = [len(bins[i]) for i in range(start_bin, n_bins)]
+    if not counts:
+        return []
+    sorted_c = sorted(counts)
+    mid = len(sorted_c) // 2
+    med = float(sorted_c[mid]) if len(sorted_c) % 2 == 1 else (sorted_c[mid - 1] + sorted_c[mid]) / 2.0
+    mean = sum(counts) / float(len(counts))
+    var = sum((c - mean) ** 2 for c in counts) / float(len(counts))
+    std = math.sqrt(var)
+    thr = max(5.0, med * 2.2, mean + 1.2 * std)
+
+    ranked = []
+    for i in range(start_bin, n_bins):
+        c = len(bins[i])
+        if c >= thr:
+            b_start = round(i * bin_sec, 1)
+            b_end = round(min(dur, (i + 1) * bin_sec), 1)
+            if b_start < 5.0 and dur > 30.0:
+                continue
+            ranked.append((c, i, b_start, b_end))
+    if not ranked:
+        return []
+
+    ranked.sort(key=lambda x: x[0], reverse=True)
+    min_sep = max(bin_sec * 2.5, dur * 0.06)
+    picked = []
+    denom = max(med, mean, 1.0)
+    for c, i, b_start, b_end in ranked:
+        center = round((b_start + b_end) / 2.0, 1)
+        if any(abs(center - p["t"]) < min_sep for p in picked):
+            continue
+        # Pick up to 3 concise non-repetitive sample phrases
+        seen_norm = {}
+        for _, txt in bins[i]:
+            clean = str(txt or "").strip()[:20]
+            if not clean:
+                continue
+            seen_norm[clean] = seen_norm.get(clean, 0) + 1
+        samples = [
+            k for k, _ in sorted(seen_norm.items(), key=lambda kv: (-kv[1], len(kv[0])))
+        ][:3]
+        picked.append({
+            "t": center,
+            "start": b_start,
+            "end": b_end,
+            "count": int(c),
+            "ratio": round(float(c) / denom, 1),
+            "samples": samples,
+        })
+        if len(picked) >= max(1, int(max_peaks)):
+            break
+
+    picked.sort(key=lambda x: x["t"])
+    return picked
 
 
 def _is_zh_lan(lan: str) -> bool:

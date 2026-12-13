@@ -389,6 +389,7 @@ class TestPreflightChecks(VideoDigestTestBase):
              mock.patch("bili_common.get_chapters", return_value=[]), \
              mock.patch("bili_common.get_official_summary", return_value=None), \
              mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
              mock.patch.object(sys, "argv", [
                  "video_digest.py", "https://www.bilibili.com/video/BV1xx411c7mD",
                  "-o", str(self.out_dir), "--no-frames", "--json",
@@ -908,6 +909,157 @@ class TestV102Enhancements(VideoDigestTestBase):
         self.assertEqual(bc.default_out_root(cwd=outside, skill_root=skill_root), Path("./video-digest-out"))
         os.environ["VIDEO_DIGEST_OUT"] = str(Path(self.tmp) / "custom_out")
         self.assertEqual(bc.default_out_root(cwd=skill_root, skill_root=skill_root), Path(self.tmp) / "custom_out")
+
+    def test_33_url_start_time_and_bili_ref_full(self):
+        self.assertEqual(bc.parse_url_start_time("https://www.bilibili.com/video/BV1xx411c7mD?t=123"), 123.0)
+        self.assertEqual(bc.parse_url_start_time("https://www.youtube.com/watch?v=abc&t=2m10s"), 130.0)
+        self.assertEqual(bc.parse_url_start_time("https://www.youtube.com/watch?v=abc&t=1h02m03s"), 3723.0)
+        self.assertEqual(bc.parse_url_start_time("https://example.com/v.mp4#t=90"), 90.0)
+        self.assertEqual(bc.parse_url_start_time("https://www.bilibili.com/video/BV1xx411c7mD?start_progress=125000"), 125.0)
+        self.assertEqual(bc.parse_url_start_time("https://www.youtube.com/watch?v=abc&start=02:15"), 135.0)
+        self.assertIsNone(bc.parse_url_start_time("https://www.youtube.com/watch?v=abc&t=-10"))
+        self.assertIsNone(bc.parse_url_start_time("https://www.youtube.com/watch?v=abc&t=0"))
+        self.assertIsNone(bc.parse_url_start_time(str(Path(self.tmp) / "local.mp4")))
+
+        bvid, page, start_t = bc.parse_bili_ref_full("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m45s")
+        self.assertEqual((bvid, page, start_t), ("BV1xx411c7mD", 2, 105.0))
+        self.assertEqual(bc.parse_bili_ref("https://www.bilibili.com/video/BV1xx411c7mD?p=2&t=1m45s"), ("BV1xx411c7mD", 2))
+
+    def test_34_comment_timeline_extraction(self):
+        comments = [
+            {"author": "路人", "likes": 999, "pinned": False, "text": "比分 1:02 对 2:03 最后 3:04 结束"},
+            {
+                "author": "课代表A",
+                "likes": 500,
+                "pinned": False,
+                "text": "00:10 开场 02:30 核心原理 05:10-08:20 实操演示 09:00 总结",
+                "_raw_text": "00:10 开场引入\n02:30 核心原理讲解\n05:10-08:20 实操演示过程\n09:00 总结回顾",
+            },
+            {
+                "author": "UP置顶",
+                "likes": 120,
+                "pinned": True,
+                "text": "0:00 简介 1:20：安装 04:05 测试 08:15 结论",
+                "_raw_text": "0:00 项目简介\n1:20：环境安装\n04:05 性能测试\n08:15 结论建议",
+            },
+        ]
+        tl = bc.extract_comment_timeline(comments, duration=600.0)
+        self.assertEqual(len(tl), 4)
+        self.assertEqual(tl[0]["author"], "UP置顶")
+        self.assertEqual(tl[0]["from"], 0.0)
+        self.assertEqual(tl[1]["from"], 80.0)
+        self.assertEqual(tl[1]["title"], "环境安装")
+        self.assertEqual(tl[3]["to"], 600.0)
+
+        # Range timestamps must not split the end time into a fake entry
+        tl_no_pin = bc.extract_comment_timeline([comments[1]], duration=600.0)
+        self.assertEqual(len(tl_no_pin), 4)
+        self.assertEqual(tl_no_pin[2]["from"], 310.0)
+        self.assertEqual(tl_no_pin[2]["to"], 500.0)
+
+        # Out-of-order and out-of-duration noise rejected
+        bad = [
+            {"author": "x", "likes": 1, "pinned": False, "text": "05:00 aa 01:00 bb 09:00 cc 02:00 dd"},
+            {"author": "y", "likes": 1, "pinned": False, "text": "00:10 开场 15:00 超界 20:00 超界"},
+        ]
+        self.assertEqual(bc.extract_comment_timeline(bad, duration=120.0), [])
+
+    def test_35_danmaku_xml_and_peak_detection(self):
+        import zlib
+        dm_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><i>'
+            '<d p="1.2,1,25,16777215,0,0,0,1">来了来了</d>'
+            '<d p="2.0,1,25,16777215,0,0,0,2">第一</d>'
+            + "".join(f'<d p="{65.0 + i * 0.2:.1f},1,25,16777215,0,0,0,{i}">前方高能</d>' for i in range(18))
+            + "".join(f'<d p="{20.0 + i * 12.0:.1f},1,25,16777215,0,0,0,{100+i}">正常弹幕{i}</d>' for i in range(12))
+            + "</i>"
+        ).encode("utf-8")
+
+        class FakeDmResp:
+            def __init__(self, data):
+                self._data = data
+            def read(self):
+                return self._data
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # Test raw deflate decompression
+        raw_comp = zlib.compressobj(level=6, wbits=-zlib.MAX_WBITS)
+        raw_bytes = raw_comp.compress(dm_xml) + raw_comp.flush()
+        with mock.patch("bili_common.urllib.request.urlopen", return_value=FakeDmResp(raw_bytes)):
+            items = bc.fetch_danmaku(12345)
+        self.assertGreaterEqual(len(items), 30)
+
+        # Test plain XML decompression
+        with mock.patch("bili_common.urllib.request.urlopen", return_value=FakeDmResp(dm_xml)):
+            items_plain = bc.fetch_danmaku(12345)
+        self.assertEqual(len(items_plain), len(items))
+
+        peaks = bc.detect_danmaku_peaks(items, duration=180.0, max_peaks=3)
+        self.assertEqual(len(peaks), 1)
+        self.assertGreaterEqual(peaks[0]["start"], 60.0)
+        self.assertLessEqual(peaks[0]["end"], 75.0)
+        self.assertIn("前方高能", peaks[0]["samples"])
+
+        # Too few danmaku returns empty silently
+        self.assertEqual(bc.detect_danmaku_peaks(items[:5], duration=180.0), [])
+
+    def test_36_bili_collection_parsing_and_season_api(self):
+        self.assertEqual(
+            bc.parse_bili_collection_ref("https://space.bilibili.com/12345/channel/collectiondetail?sid=67890"),
+            ("12345", "67890"),
+        )
+        self.assertEqual(
+            bc.parse_bili_collection_ref("https://space.bilibili.com/12345/lists/67890?type=season"),
+            ("12345", "67890"),
+        )
+        self.assertEqual(
+            bc.parse_bili_collection_ref("https://www.bilibili.com/list/12345?sid=67890"),
+            ("12345", "67890"),
+        )
+        self.assertEqual(
+            bc.parse_bili_collection_ref("https://www.bilibili.com/video/BV1xx411c7mD"),
+            (None, None),
+        )
+
+        mock_view = {
+            "owner": {"mid": 555},
+            "ugc_season": {
+                "id": 999,
+                "mid": 555,
+                "title": "测试合集",
+                "ep_count": 2,
+                "sections": [{
+                    "episodes": [
+                        {"bvid": "BV1aaa111111", "title": "第一集", "arc": {"duration": 100}},
+                        {"bvid": "BV1bbb222222", "title": "第二集", "arc": {"duration": 200}},
+                    ]
+                }],
+            },
+        }
+        col = bc.extract_bili_season_from_view(mock_view)
+        self.assertEqual(col["title"], "测试合集")
+        self.assertEqual(col["total"], 2)
+        self.assertEqual(col["episodes"][1]["bvid"], "BV1bbb222222")
+
+        fake_api = {
+            "code": 0,
+            "data": {
+                "meta": {"name": "合集·测试", "total": 2},
+                "archives": [
+                    {"bvid": "BV1aaa111111", "title": "第一集", "duration": 100},
+                    {"bvid": "BV1bbb222222", "title": "第二集", "duration": 200},
+                ],
+            },
+        }
+        with mock.patch("bili_common.api", return_value=fake_api):
+            res = bc.get_bili_season_list("555", "999")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["list_kind"], "bili_season")
+        self.assertEqual(res["total_pages"], 2)
+        self.assertEqual(res["total_duration"], 300.0)
 
 
 if __name__ == "__main__":

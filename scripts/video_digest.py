@@ -21,6 +21,7 @@ import shutil
 import sys
 import tempfile
 import time
+import urllib.parse
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -44,9 +45,10 @@ def gather_bili(
     whisper_lang=None,
     include_summary=True,
     include_comments=True,
+    include_danmaku=True,
 ):
-    """Fetch Bilibili metadata, chapters, subtitles, optional official AI summary & top comments."""
-    bvid, page = bc.parse_bili_ref(src)
+    """Fetch Bilibili metadata, chapters, subtitles, optional official AI summary, top comments & danmaku peaks."""
+    bvid, page, focus_time = bc.parse_bili_ref_full(src)
     if not bvid:
         raise bc.BiliError("从链接里认不出 BV 号: %s" % src)
     view = bc.get_view_or_raise(bvid, cookie)
@@ -59,6 +61,7 @@ def gather_bili(
     actual_page = page_info.get("page") or 1
     total_pages = page_info.get("total_pages") or 1
     pages = bc.extract_pages_list(view)
+    collection = bc.extract_bili_season_from_view(view)
     owner = view.get("owner") or {}
     author = owner.get("name") or ""
     up_mid = owner.get("mid")
@@ -85,11 +88,32 @@ def gather_bili(
 
     chapters = bc.get_chapters(bvid, cid, cookie) if include_summary else []
     official_summary = bc.get_official_summary(bvid, cid, up_mid, cookie) if include_summary else None
-    comments = bc.get_top_comments(aid, cookie, limit=5) if include_comments else []
+    comment_timeline = []
+    comments = []
+    if include_comments:
+        try:
+            comments = bc.get_top_comments(aid, cookie, limit=5, keep_raw=True)
+        except TypeError:
+            comments = bc.get_top_comments(aid, cookie, limit=5)
+        comment_timeline = bc.extract_comment_timeline(comments, duration=duration)
+        for cm in comments:
+            if isinstance(cm, dict):
+                cm.pop("_raw_text", None)
+
+    danmaku_peaks = []
+    if include_danmaku and cid and (not text or duration >= 180.0):
+        dm_items = bc.fetch_danmaku(cid, cookie=cookie)
+        if dm_items:
+            danmaku_peaks = bc.detect_danmaku_peaks(dm_items, duration=duration, max_peaks=5)
 
     url = "https://www.bilibili.com/video/%s" % bvid
     if actual_page > 1:
         url = "%s?p=%d" % (url, actual_page)
+    valid_focus = (
+        round(float(focus_time), 2)
+        if (focus_time is not None and 0.0 < float(focus_time) and (duration <= 0.0 or float(focus_time) <= duration))
+        else None
+    )
 
     info = {
         "kind": "bilibili",
@@ -98,10 +122,12 @@ def gather_bili(
         "part": part,
         "total_pages": total_pages,
         "pages": pages,
+        "collection": collection,
         "cid": cid,
         "title": title,
         "author": author,
         "duration": duration,
+        "focus_time": valid_focus,
         "desc": desc,
         "transcript": text,
         "segments": segs,
@@ -109,6 +135,8 @@ def gather_bili(
         "lan": lan,
         "url": url,
         "chapters": chapters,
+        "comment_timeline": comment_timeline,
+        "danmaku_peaks": danmaku_peaks,
         "official_summary": official_summary,
         "comments": comments,
     }
@@ -175,7 +203,13 @@ def fetch_ytdlp_subtitles(url, workdir, timeout=60):
 def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=None):
     meta = vsf.probe(path) or {}
     duration = meta.get("duration") or 0
-    text, src_label, lan, segs = "", "无字幕（本地文件）", "", []
+    is_audio = bool(
+        meta.get("media_kind") == "audio"
+        or (meta.get("has_video") is False and duration > 0)
+        or (not meta and Path(str(path)).suffix.lower() in vsf.ys.DIRECT_AUDIO_EXTS)
+    )
+    default_sub = "无字幕（本地音频）" if is_audio else "无字幕（本地文件）"
+    text, src_label, lan, segs = "", default_sub, "", []
     if enable_whisper:
         got, w_segs, w_lan, err = bc.whisper_transcribe_file(
             path,
@@ -190,6 +224,7 @@ def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=
             log("[字幕] Whisper 未成功: %s" % err)
     return {
         "kind": "local",
+        "media_kind": "audio" if is_audio else "video",
         "bvid": "",
         "page": 1,
         "part": "",
@@ -334,6 +369,7 @@ def render_md(info, frames, points):
     norm_frames = bc.normalize_frames(frames, representative_only=True)
     dur = int(info.get("duration") or 0)
     is_images = info.get("media_kind") == "images" or info.get("kind") == "douyin_images"
+    is_audio = info.get("media_kind") == "audio"
     heading = info.get("title") or "未命名视频"
     if info.get("total_pages", 1) > 1 and info.get("part"):
         heading = "%s (P%d: %s)" % (heading, info.get("page", 1), info["part"])
@@ -345,8 +381,17 @@ def render_md(info, frames, points):
         lines.append("- %s：%s" % (author_label, info["author"]))
     if is_images:
         lines.append("- 类型：图文（%d 张）" % len(norm_frames))
+    elif is_audio:
+        lines.append("- 类型：纯音频")
+        lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
     else:
         lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
+    focus_t = info.get("focus_time")
+    if focus_t is not None and float(focus_t) > 0:
+        lines.append("- 链接焦点时间：`%s`（%.1fs，已确保该时刻附近入帧）" % (bc.format_ts_label(float(focus_t)), float(focus_t)))
+    col = info.get("collection")
+    if isinstance(col, dict) and col.get("title"):
+        lines.append("- 所属合集：《%s》（共 %d 集，可用 `--list-pages` 查看）" % (col["title"], int(col.get("total") or len(col.get("episodes") or []))))
     stats = info.get("stats") or {}
     if any(int(stats.get(k) or 0) > 0 for k in ("likes", "comments", "collects")):
         lines.append(
@@ -357,7 +402,8 @@ def render_md(info, frames, points):
         info["sub_src"],
         ("（%s）" % info["lan"]) if info.get("lan") else "",
     ))
-    lines.append("- 画面帧：%d 张" % len(norm_frames))
+    if not is_audio:
+        lines.append("- 画面帧：%d 张" % len(norm_frames))
     lines.append("- 处理时间：%s" % datetime.now().strftime("%Y-%m-%d %H:%M"))
     lines.append("")
 
@@ -402,6 +448,7 @@ def render_md(info, frames, points):
         ]
 
     chapters = info.get("chapters") or []
+    comment_timeline = info.get("comment_timeline") or []
     page = info.get("page") or 1
     if chapters:
         lines += ["## 视频章节", ""]
@@ -411,6 +458,33 @@ def render_md(info, frames, points):
             jump = bc.bili_jump(info.get("url", ""), t_ch, page=page)
             link = "[%s](%s)" % (ts_str, jump) if jump else "`%s`" % ts_str
             lines.append("- %s %s" % (link, ch.get("title") or "章节"))
+        lines.append("")
+    elif comment_timeline:
+        ct_author = str(comment_timeline[0].get("author") or "评论区用户").strip()
+        ct_likes = int(comment_timeline[0].get("likes") or 0)
+        lines += [f"## 评论区时间轴（课代表 **{ct_author}** 👍 {ct_likes}，仅供参考）", ""]
+        for ch in comment_timeline:
+            t_ch = float(ch.get("from") or 0)
+            ts_str = bc.format_ts_label(t_ch)
+            jump = bc.bili_jump(info.get("url", ""), t_ch, page=page)
+            link = "[%s](%s)" % (ts_str, jump) if jump else "`%s`" % ts_str
+            lines.append("- %s %s" % (link, ch.get("title") or "节点"))
+        lines.append("")
+
+    danmaku_peaks = info.get("danmaku_peaks") or []
+    if danmaku_peaks:
+        lines += ["## 弹幕高能时段（辅助参考）", ""]
+        for pk in danmaku_peaks:
+            s_lbl = bc.format_ts_label(float(pk.get("start") or 0))
+            e_lbl = bc.format_ts_label(float(pk.get("end") or 0))
+            jump = bc.bili_jump(info.get("url", ""), float(pk.get("t") or 0), page=page)
+            rng_txt = "[%s–%s](%s)" % (s_lbl, e_lbl, jump) if jump else "`%s–%s`" % (s_lbl, e_lbl)
+            samples = " / ".join(str(x) for x in (pk.get("samples") or []) if x)
+            sample_part = f"：「{samples}」" if samples else ""
+            lines.append(
+                "- %s 弹幕 %d 条（基准 %.1f×）%s"
+                % (rng_txt, int(pk.get("count") or 0), float(pk.get("ratio") or 1.0), sample_part)
+            )
         lines.append("")
 
     if official_summary:
@@ -453,7 +527,7 @@ def render_md(info, frames, points):
         ]
 
     header_lines_above = sum(s.count("\n") + 1 for s in lines)
-    is_long = (not is_images) and bc.should_render_long_nav(
+    is_long = (not is_images) and (not is_audio) and bc.should_render_long_nav(
         info.get("duration") or 0,
         len(transcript_str),
     )
@@ -463,7 +537,7 @@ def render_md(info, frames, points):
         sections = bc.build_long_video_sections(
             info.get("duration") or 0,
             blocks,
-            chapters=chapters,
+            chapters=chapters or comment_timeline,
             frames=norm_frames,
             sheet_pages=sheet_meta.get("pages") or [],
         )
@@ -472,9 +546,10 @@ def render_md(info, frames, points):
     info["sections"] = sections
 
     lines += sub_header
+    fallback_empty = "（纯音频无内置字幕；如需逐字转写可追加 --whisper）" if is_audio else "（无可用字幕）"
     lines += [
         ("\n\n".join(b["text"] for b in blocks)
-         or transcript_str or "（无可用字幕）"),
+         or transcript_str or fallback_empty),
         "",
     ]
 
@@ -606,6 +681,7 @@ def main():
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐")
     ap.add_argument("--no-comments", action="store_true", help="不抓取置顶与高赞评论")
     ap.add_argument("--no-summary", action="store_true", help="不抓取 B 站官方 AI 总结与章节")
+    ap.add_argument("--no-danmaku", action="store_true", help="不抓取 B 站公开弹幕高能锚点")
     ap.add_argument(
         "--subtitle-strip",
         choices=["auto", "on", "off"],
@@ -666,21 +742,36 @@ def main():
     log("=" * 56)
 
     try:
-        if a.list_pages:
-            if not vsf.is_bili(src):
-                raise RuntimeError("--list-pages 仅支持 B 站视频链接或 BV 号")
-            bvid, _ = bc.parse_bili_ref(src)
-            if not bvid:
-                raise bc.BiliError("从链接里认不出 BV 号: %s" % src)
-            _, raw_cookie = bc.load_cred_optional()
-            effective_cookie = bc.ensure_anon_cookie(raw_cookie)
-            view = bc.get_view_or_raise(bvid, effective_cookie)
-            pages = bc.extract_pages_list(view, include_single=True)
-            total_dur = sum(float(p.get("duration") or 0) for p in pages)
-            title = (view.get("title") or "").strip()
-            author = ((view.get("owner") or {}).get("name") or "").strip()
-            if a.json:
-                _emit_json({
+        auto_is_collection = bool(
+            bc.parse_bili_collection_ref(src)[0]
+            or vsf.is_playlist_url(src, strict_only_playlist=True)
+        )
+        if a.list_pages or auto_is_collection:
+            mid_col, sid_col = bc.parse_bili_collection_ref(src)
+            if mid_col and sid_col:
+                _, raw_cookie = bc.load_cred_optional()
+                effective_cookie = bc.ensure_anon_cookie(raw_cookie)
+                payload = bc.get_bili_season_list(mid_col, sid_col, cookie=effective_cookie)
+                if a.json:
+                    _emit_json(payload)
+                else:
+                    log(f"{payload['title']}（合集 {payload['season_id']}，共 {payload['total_pages']} 集）")
+                    for p in payload["pages"]:
+                        log(f"  [{p['page']}] {p['part']} ({bc.format_ts_label(p['duration'])}) {p.get('url', '')}")
+                return 0
+            if vsf.is_bili(src):
+                bvid, _ = bc.parse_bili_ref(src)
+                if not bvid:
+                    raise bc.BiliError("从链接里认不出 BV 号: %s" % src)
+                _, raw_cookie = bc.load_cred_optional()
+                effective_cookie = bc.ensure_anon_cookie(raw_cookie)
+                view = bc.get_view_or_raise(bvid, effective_cookie)
+                pages = bc.extract_pages_list(view, include_single=True)
+                total_dur = sum(float(p.get("duration") or 0) for p in pages)
+                title = (view.get("title") or "").strip()
+                author = ((view.get("owner") or {}).get("name") or "").strip()
+                col = bc.extract_bili_season_from_view(view)
+                payload = {
                     "ok": True,
                     "mode": "list_pages",
                     "bvid": bvid,
@@ -689,12 +780,28 @@ def main():
                     "total_pages": len(pages),
                     "total_duration": round(total_dur, 1),
                     "pages": pages,
-                })
-            else:
-                log(f"{title}（{bvid}，共 {len(pages)} 集）")
-                for p in pages:
-                    log(f"  [P{p['page']}] {p['part']} ({bc.format_ts_label(p['duration'])})")
-            return 0
+                }
+                if col:
+                    payload["collection"] = col
+                if a.json:
+                    _emit_json(payload)
+                else:
+                    log(f"{title}（{bvid}，共 {len(pages)} 集）")
+                    for p in payload["pages"]:
+                        log(f"  [P{p['page']}] {p['part']} ({bc.format_ts_label(p['duration'])})")
+                    if col:
+                        log(f"所属合集：《{col['title']}》（共 {col['total']} 集）")
+                return 0
+            if vsf.is_playlist_url(src, strict_only_playlist=False):
+                payload = vsf.ytdlp_playlist_items(src)
+                if a.json:
+                    _emit_json(payload)
+                else:
+                    log(f"{payload['title']}（共 {payload['total_pages']} 项）")
+                    for p in payload["pages"]:
+                        log(f"  [{p['page']}] {p['part']} ({bc.format_ts_label(p['duration'])}) {p.get('url', '')}")
+                return 0
+            raise RuntimeError("--list-pages 仅支持 B 站视频/合集链接、BV 号或外部播单链接")
 
         bili_view = None
         douyin_prefetched = None
@@ -723,6 +830,7 @@ def main():
                 whisper_lang=a.whisper_lang,
                 include_summary=not a.no_summary,
                 include_comments=not a.no_comments,
+                include_danmaku=not a.no_danmaku,
             )
             folder_name = bc.out_name(info["bvid"], info["title"], page=info.get("page", 1))
             process_src = src
@@ -745,63 +853,130 @@ def main():
                 url_fallback = True
         if (not vsf.is_bili(src)) and (url_fallback or (not dc.is_douyin(src))):
             if vsf.is_url(src):
-                bc.require_ffmpeg(need_ffprobe=True)
-                tmp = Path(tempfile.mkdtemp(prefix="vd_"))
-                log("[1/3] 获取链接元数据与平台字幕...")
-                url_meta = vsf.ytdlp_meta(src)
-                folder_name = vsf.url_folder_name(src, url_meta)
-                text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
-
-                probe_dir_pre = out_root / folder_name
-                if not a.force and bc.already_processed(probe_dir_pre):
-                    log("[跳过] 已有档案：%s" % probe_dir_pre)
-                    log("        要重跑加 --force")
-                    if a.json:
-                        _emit_skip_json(probe_dir_pre, folder_name)
-                    return 0
-
-                need_whisper_dl = (not text) and bool(a.whisper)
-                local_vid = None
-                local_meta = {}
-                if need_whisper_dl:
-                    log("[1/3] 下载（非B站源，用于语音转录）...")
-                    local_vid = vsf.fetch_url(src, tmp, "high")
-                    local_meta = vsf.probe(str(local_vid)) or {}
-
-                duration = float(url_meta.get("duration") or local_meta.get("duration") or 0)
-                if not text and a.whisper and local_vid:
-                    got, w_segs, w_lan, err = bc.whisper_transcribe_file(
-                        str(local_vid),
-                        duration=duration,
-                        model_size=a.whisper_model,
-                        language=a.whisper_lang,
-                        log_fn=log,
+                focus_t_url = bc.parse_url_start_time(src)
+                direct_info = vsf.probe_direct_http_media(src) if vsf.is_direct_media_url(src) else None
+                if isinstance(direct_info, dict):
+                    tmp = Path(tempfile.mkdtemp(prefix="vd_"))
+                    raw_stem = urllib.parse.unquote(Path(urllib.parse.urlparse(src).path).stem) or "media"
+                    folder_name = bc.out_name("", raw_stem)
+                    final_url = direct_info.get("final_url") or src
+                    is_audio_url = direct_info.get("media_kind") == "audio"
+                    if (not is_audio_url and not a.no_frames) or a.whisper:
+                        bc.require_ffmpeg(need_ffprobe=True)
+                    duration = 0.0
+                    try:
+                        p_meta = vsf.probe(final_url) or {}
+                        duration = float(p_meta.get("duration") or 0.0)
+                        if p_meta.get("media_kind") == "audio" or (p_meta.get("has_video") is False and duration > 0):
+                            is_audio_url = True
+                    except Exception:
+                        duration = float(vsf.stream_duration(final_url, direct_info.get("headers") or "", 0.0) or 0.0)
+                    text, sub_label, lan, segs = "", ("无字幕（直链音频）" if is_audio_url else "无字幕（直链视频）"), "", []
+                    if a.whisper:
+                        dl_ext = direct_info.get("ext") or ("mp3" if is_audio_url else "mp4")
+                        dl_file = vsf.ytdlp_download_probe(
+                            final_url, tmp / f"media.{dl_ext}",
+                            headers=direct_info.get("headers") or "",
+                        )
+                        got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                            str(dl_file), duration=duration,
+                            model_size=a.whisper_model, language=a.whisper_lang, log_fn=log,
+                        )
+                        if got:
+                            text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
+                        else:
+                            log("[字幕] Whisper 未成功: %s" % err)
+                    valid_focus = (
+                        round(float(focus_t_url), 2)
+                        if (focus_t_url is not None and 0.0 < float(focus_t_url) and (duration <= 0.0 or float(focus_t_url) <= duration))
+                        else None
                     )
-                    if got:
-                        text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
-                    else:
-                        log("[字幕] Whisper 未成功: %s" % err)
+                    info = {
+                        "kind": "url",
+                        "media_kind": "audio" if is_audio_url else "video",
+                        "bvid": "",
+                        "page": 1,
+                        "part": "",
+                        "total_pages": 1,
+                        "pages": [],
+                        "cid": None,
+                        "title": raw_stem,
+                        "author": "",
+                        "duration": duration,
+                        "focus_time": valid_focus,
+                        "desc": "",
+                        "chapters": [],
+                        "transcript": text,
+                        "segments": segs,
+                        "sub_src": sub_label,
+                        "lan": lan,
+                        "url": src,
+                    }
+                    process_src = src
+                else:
+                    bc.require_ffmpeg(need_ffprobe=True)
+                    tmp = Path(tempfile.mkdtemp(prefix="vd_"))
+                    log("[1/3] 获取链接元数据与平台字幕...")
+                    url_meta = vsf.ytdlp_meta(src)
+                    folder_name = vsf.url_folder_name(src, url_meta)
+                    text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
-                info = {
-                    "kind": "url",
-                    "bvid": "",
-                    "page": 1,
-                    "part": "",
-                    "total_pages": 1,
-                    "pages": [],
-                    "cid": None,
-                    "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
-                    "author": url_meta.get("uploader") or "",
-                    "duration": duration,
-                    "desc": url_meta.get("description") or "",
-                    "chapters": url_meta.get("chapters") or [],
-                    "transcript": text,
-                    "segments": segs,
-                    "sub_src": sub_label,
-                    "lan": lan,
-                    "url": url_meta.get("webpage_url") or src,
-                }
-                process_src = str(local_vid) if local_vid else src
+                    probe_dir_pre = out_root / folder_name
+                    if not a.force and bc.already_processed(probe_dir_pre):
+                        log("[跳过] 已有档案：%s" % probe_dir_pre)
+                        log("        要重跑加 --force")
+                        if a.json:
+                            _emit_skip_json(probe_dir_pre, folder_name)
+                        return 0
+
+                    need_whisper_dl = (not text) and bool(a.whisper)
+                    local_vid = None
+                    local_meta = {}
+                    if need_whisper_dl:
+                        log("[1/3] 下载（非B站源，用于语音转录）...")
+                        local_vid = vsf.fetch_url(src, tmp, "high")
+                        local_meta = vsf.probe(str(local_vid)) or {}
+
+                    duration = float(url_meta.get("duration") or local_meta.get("duration") or 0)
+                    if not text and a.whisper and local_vid:
+                        got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                            str(local_vid),
+                            duration=duration,
+                            model_size=a.whisper_model,
+                            language=a.whisper_lang,
+                            log_fn=log,
+                        )
+                        if got:
+                            text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
+                        else:
+                            log("[字幕] Whisper 未成功: %s" % err)
+
+                    valid_focus = (
+                        round(float(focus_t_url), 2)
+                        if (focus_t_url is not None and 0.0 < float(focus_t_url) and (duration <= 0.0 or float(focus_t_url) <= duration))
+                        else None
+                    )
+                    info = {
+                        "kind": "url",
+                        "bvid": "",
+                        "page": 1,
+                        "part": "",
+                        "total_pages": 1,
+                        "pages": [],
+                        "cid": None,
+                        "title": url_meta.get("title") or (local_vid.stem if local_vid else folder_name),
+                        "author": url_meta.get("uploader") or "",
+                        "duration": duration,
+                        "focus_time": valid_focus,
+                        "desc": url_meta.get("description") or "",
+                        "chapters": url_meta.get("chapters") or [],
+                        "transcript": text,
+                        "segments": segs,
+                        "sub_src": sub_label,
+                        "lan": lan,
+                        "url": url_meta.get("webpage_url") or src,
+                    }
+                    process_src = str(local_vid) if local_vid else src
             else:
                 if (not a.no_frames) or a.whisper:
                     bc.require_ffmpeg(need_ffprobe=True)
@@ -829,10 +1004,28 @@ def main():
 
         frames, points = [], []
         out = probe_dir
-        if not a.no_frames:
+        if info.get("media_kind") == "audio":
+            log("[抽帧] 检测到纯音频输入，自动跳过抽帧")
+        elif not a.no_frames:
             log("[抽帧] 开始...")
             try:
-                chapter_anchors = [c["from"] for c in (info.get("chapters") or [])]
+                chapters_raw = info.get("chapters") or []
+                comment_tl = info.get("comment_timeline") or []
+                dm_peaks = info.get("danmaku_peaks") or []
+                must_anchors = [c["from"] for c in chapters_raw]
+                extra_cues = [float(p["t"]) for p in dm_peaks if p.get("t") is not None]
+                if not chapters_raw and comment_tl:
+                    extra_cues.extend(float(c["from"]) for c in comment_tl)
+                    if len(comment_tl) <= 10:
+                        must_anchors.extend(c["from"] for c in comment_tl)
+                    else:
+                        step = (len(comment_tl) - 1) / 9.0
+                        for i_c in range(10):
+                            must_anchors.append(comment_tl[int(round(i_c * step))]["from"])
+                if not info.get("transcript") and not chapters_raw and dm_peaks:
+                    top_dm = sorted(dm_peaks, key=lambda x: x.get("count") or 0, reverse=True)[:3]
+                    must_anchors.extend(float(p["t"]) for p in top_dm)
+
                 if info.get("media_kind") == "images":
                     eff_strip = "off"
                 elif a.no_subtitle_strip or a.subtitle_strip == "off":
@@ -858,9 +1051,11 @@ def main():
                     bili_view=bili_view,
                     douyin_item=douyin_prefetched,
                     url_meta=url_meta,
-                    must_include=chapter_anchors,
+                    must_include=must_anchors,
                     subtitle_strip=eff_strip,
                     subtitle_segments=info.get("segments") or [],
+                    extra_cue_times=extra_cues or None,
+                    focus_time=info.get("focus_time"),
                 )
                 frames = bc.normalize_frames(got.get("frames"), representative_only=True)
                 points = got.get("points") or []
@@ -934,6 +1129,9 @@ def main():
                 "is_long_video": bool(info.get("sections")),
                 "sections_count": len(info.get("sections") or []),
                 "chapters_count": len(info.get("chapters") or []),
+                "comment_timeline_count": len(info.get("comment_timeline") or []),
+                "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
+                "focus_time": info.get("focus_time"),
                 "comments_count": len(info.get("comments") or []),
                 "has_official_summary": bool(info.get("official_summary")),
                 "anonymous_bili": is_anonymous_bili,
@@ -996,6 +1194,9 @@ def _emit_skip_json(out_dir: Path, folder_name: str, fallback_info: dict = None,
         "is_long_video": bool(info.get("sections")),
         "sections_count": len(info.get("sections") or []),
         "chapters_count": len(info.get("chapters") or []),
+        "comment_timeline_count": len(info.get("comment_timeline") or []),
+        "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
+        "focus_time": info.get("focus_time"),
         "comments_count": len(info.get("comments") or []),
         "has_official_summary": bool(info.get("official_summary")),
         "anonymous_bili": bool(anonymous_bili),

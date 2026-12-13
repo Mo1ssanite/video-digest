@@ -141,6 +141,7 @@ class TestEndToEndOfflinePipelines(VideoDigestTestBase):
              mock.patch("bili_common.get_chapters", return_value=[]), \
              mock.patch("bili_common.get_official_summary", return_value=None), \
              mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
              mock.patch("video_scene_frames.process", side_effect=fake_vsf_proc), \
              mock.patch.object(sys, "argv", [
                  "video_digest.py", "https://www.bilibili.com/video/BV1aa1234567?p=2",
@@ -1073,6 +1074,106 @@ class TestV130Features(VideoDigestTestBase):
         md_tbl = sl.format_markdown_report(rep["results"])
         self.assertIn("| `bili_short_nosub` | PASS |", md_tbl)
         self.assertIn("| `bili_multipage_list` | PASS |", md_tbl)
+
+    def test_39_direct_http_media_and_audio_only_graceful(self):
+        self.assertTrue(vsf.is_direct_media_url("https://cdn.example.com/demo.mp4?token=1"))
+        self.assertTrue(vsf.is_direct_media_url("https://cdn.example.com/podcast.mp3"))
+        self.assertFalse(vsf.is_direct_media_url("https://www.bilibili.com/video/BV1xx411c7mD"))
+        self.assertFalse(vsf.is_direct_media_url("https://www.youtube.com/watch?v=abc"))
+
+        # Mock direct HTTP MP4 Range probe -> resolves zero yt-dlp
+        mp4_head = _make_mock_mp4_header(1280, 720)
+        class FakeDirectResp:
+            status = 206
+            headers = {
+                "Content-Type": "video/mp4",
+                "Content-Range": "bytes 0-65535/5000000",
+                "Accept-Ranges": "bytes",
+            }
+            def read(self, n=-1):
+                return mp4_head
+            def geturl(self):
+                return "https://cdn.example.com/demo.mp4"
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("ytdlp_source.urllib.request.urlopen", return_value=FakeDirectResp()):
+            d_info = vsf.probe_direct_http_media("https://cdn.example.com/demo.mp4")
+        self.assertEqual(d_info["media_kind"], "video")
+        self.assertTrue(d_info["accept_ranges"])
+        self.assertTrue(d_info["prefer_single_high"])
+        self.assertEqual((d_info["width"], d_info["height"]), (1280, 720))
+
+        # Audio file with attached_pic cover art must be detected as audio-only
+        audio_ffprobe = json.dumps({
+            "streams": [
+                {"codec_type": "audio", "duration": "123.4", "codec_name": "mp3"},
+                {"codec_type": "video", "width": 500, "height": 500, "disposition": {"attached_pic": 1}},
+            ],
+            "format": {"duration": "123.4"},
+        })
+        fake_mp3 = Path(self.tmp) / "episode.mp3"
+        fake_mp3.write_bytes(b"ID3")
+        with mock.patch("video_scene_frames.run", return_value=subprocess.CompletedProcess(["ffprobe"], 0, audio_ffprobe, "")):
+            p_audio = vsf.probe(str(fake_mp3))
+        self.assertEqual(p_audio["media_kind"], "audio")
+        self.assertFalse(p_audio["has_video"])
+        self.assertTrue(p_audio["has_audio"])
+
+        # video_digest gracefully skips frames for local audio
+        buf = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value=p_audio), \
+             mock.patch("video_scene_frames.process", side_effect=AssertionError("should skip frames for audio")), \
+             mock.patch.object(sys, "argv", ["video_digest.py", str(fake_mp3), "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf):
+            rc = vd.main()
+        self.assertEqual(rc, 0)
+        res = json.loads(buf.getvalue().strip())
+        self.assertEqual(res["media_kind"], "audio")
+        self.assertEqual(res["frame_count"], 0)
+        self.assertIn("纯音频", Path(res["index_md"]).read_text(encoding="utf-8"))
+
+        # video_scene_frames gives a clear message for audio-only input
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value=p_audio):
+            with self.assertRaises(RuntimeError) as ctx:
+                vsf.process(str(fake_mp3), self.out_dir)
+        self.assertIn("纯音频", str(ctx.exception))
+
+    def test_40_playlist_list_pages_and_pyproject_consistency(self):
+        self.assertTrue(vsf.is_playlist_url("https://www.youtube.com/playlist?list=PL123", strict_only_playlist=True))
+        self.assertFalse(vsf.is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123", strict_only_playlist=True))
+        self.assertFalse(vsf.is_playlist_url("https://www.youtube.com/watch?v=abc&list=PL123", strict_only_playlist=False))
+
+        fake_pl_json = json.dumps({
+            "title": "Demo Playlist",
+            "uploader": "ChannelA",
+            "entries": [
+                {"id": "v1", "title": "Part 1", "duration": 60, "url": "v1"},
+                {"id": "v2", "title": "Part 2", "duration": 120, "url": "v2"},
+            ],
+        })
+        buf_pl = io.StringIO()
+        with mock.patch("video_scene_frames.run", return_value=subprocess.CompletedProcess(["yt-dlp"], 0, fake_pl_json, "")), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.youtube.com/playlist?list=PL123", "--json"]), \
+             contextlib.redirect_stdout(buf_pl):
+            rc_pl = vd.main()
+        self.assertEqual(rc_pl, 0)
+        pl_res = json.loads(buf_pl.getvalue().strip())
+        self.assertEqual(pl_res["mode"], "list_pages")
+        self.assertEqual(pl_res["list_kind"], "playlist")
+        self.assertEqual(pl_res["total_pages"], 2)
+        self.assertEqual(pl_res["pages"][0]["url"], "https://www.youtube.com/watch?v=v1")
+
+        # Validate pyproject.toml py-modules cover all scripts/*.py
+        repo_root = Path(__file__).resolve().parents[1]
+        pyproj_txt = (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+        actual_mods = {p.stem for p in (repo_root / "scripts").glob("*.py")}
+        for mod in actual_mods:
+            self.assertIn(f'"{mod}"', pyproj_txt, f"pyproject.toml missing py-module: {mod}")
 
 
 if __name__ == "__main__":
