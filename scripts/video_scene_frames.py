@@ -216,7 +216,8 @@ def bili_prepare(src, view=None):
             and low.get("height") == high.get("height")
         )
     )
-    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream)
+    est_frames = effective_max_frames(dur_for_est, default_max=40)
+    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream, est_frames=est_frames)
 
     return {
         "bvid": bvid,
@@ -407,6 +408,7 @@ _is_range_direct_format = ys._is_range_direct_format
 _ytdlp_est_bytes = ys._ytdlp_est_bytes
 _ytdlp_codec_rank = ys._ytdlp_codec_rank
 ytdlp_pick_streams = ys.ytdlp_pick_streams
+ytdlp_pick_subtitle_track = ys.ytdlp_pick_subtitle_track
 url_folder_name = ys.url_folder_name
 direct_media_folder_name = ys.direct_media_folder_name
 is_direct_media_url = ys.is_direct_media_url
@@ -780,10 +782,11 @@ parse_crop_spec = sr.parse_crop_spec
 crop_frame_file = sr.crop_frame_file
 
 
-def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=6):
+def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=6, local_block_threshold=12.0):
     return sr.dedupe_frames(
         frames, threshold=threshold, keep_at_least=keep_at_least,
         max_keep=max_keep, window=window, log_fn=log,
+        local_block_threshold=local_block_threshold,
     )
 
 
@@ -919,9 +922,15 @@ def process(
             log(f"[2/4] 元数据: {meta.get('width')}x{meta.get('height')} {meta.get('fps')}fps {meta['duration']}s")
 
         eff_fps = effective_sample_fps(meta["duration"], sample_fps=sample_fps)
-        log(f"[3/4] 分块变化扫描（{eff_fps:.1f}fps 采样）...")
+        sw = int(meta.get("width") or media.width or 0)
+        sh = int(meta.get("height") or media.height or 0)
+        scan_w, scan_h = (144, 256) if (sh > sw > 0) else (256, 144)
+        log(f"[3/4] 分块变化扫描（{eff_fps:.1f}fps 采样，{scan_w}x{scan_h}）...")
         t0 = time.time()
-        scores, times, areas = scan_scores(probe_file, fps=eff_fps)
+        if (scan_w, scan_h) != (256, 144):
+            scores, times, areas = scan_scores(probe_file, fps=eff_fps, width=scan_w, height=scan_h)
+        else:
+            scores, times, areas = scan_scores(probe_file, fps=eff_fps)
         if len(scores) == 0:
             raise RuntimeError("扫描没有拿到任何帧，视频可能损坏")
         log(f"      用时 {time.time() - t0:.1f}s，得分 中位 {np.median(scores):.2f} "
@@ -1712,12 +1721,16 @@ def drill_range(
         span_s = end_s - start_s
         eff_fps = float(sample_fps) if sample_fps is not None else (3.0 if span_s <= 1200.0 else 1.5)
         eff_fps = max(0.2, eff_fps)
+        rw = int(media.width or (meta.get("probe") or {}).get("width") or 0)
+        rh = int(media.height or (meta.get("probe") or {}).get("height") or 0)
+        scan_w, scan_h = (144, 256) if (rh > rw > 0) else (256, 144)
 
         log(f"[--range] 区间 {bc.format_ts_label(start_s)}–{bc.format_ts_label(end_s)}（{span_s:.1f}s，{eff_fps:.1f}fps 局部扫描）...")
         scores = np.array([], dtype=np.float32)
         times = np.array([], dtype=np.float32)
         areas = np.array([], dtype=np.float32)
 
+        scan_kw = {"width": scan_w, "height": scan_h} if (scan_w, scan_h) != (256, 144) else {}
         if media.low_urls:
             for cand_u in media.low_urls:
                 scores, times, areas = scan_scores(
@@ -1726,6 +1739,7 @@ def drill_range(
                     start_sec=start_s,
                     end_sec=end_s,
                     headers=media.low_headers,
+                    **scan_kw,
                 )
                 if len(scores) > 0:
                     break
@@ -1735,7 +1749,7 @@ def drill_range(
                     media.low_urls = []
                     media.high_urls = []
                     ms.ensure_local_high_if_needed(media, tmpdir, ops)
-                    scores, times, areas = scan_scores(media.local_path, fps=eff_fps, start_sec=start_s, end_sec=end_s)
+                    scores, times, areas = scan_scores(media.local_path, fps=eff_fps, start_sec=start_s, end_sec=end_s, **scan_kw)
                 if len(scores) == 0:
                     raise RuntimeError(f"远程区间扫描失败（{start_s:.1f}s-{end_s:.1f}s），请稍后重试")
         else:
@@ -1744,6 +1758,7 @@ def drill_range(
                 fps=eff_fps,
                 start_sec=start_s,
                 end_sec=end_s,
+                **scan_kw,
             )
             if len(scores) == 0:
                 raise RuntimeError(f"本地区间扫描未获取到帧（{start_s:.1f}s-{end_s:.1f}s）")

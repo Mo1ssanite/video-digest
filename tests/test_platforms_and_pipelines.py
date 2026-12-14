@@ -1237,19 +1237,107 @@ class TestV130Features(VideoDigestTestBase):
         self.assertEqual(r1["frame_count"], 2)
         self.assertIn("链接焦点时间", (arch / "index.md").read_text(encoding="utf-8"))
 
-        # Case B: ?t=46 is within +/-3s of 45.0s -> zero-network skip returning focus_time & focus_frame
+        # Case B: ?t=45.6 is within +/-1.0s of 45.0s -> zero-network skip returning focus_time & focus_frame
         buf2 = io.StringIO()
         with mock.patch.object(vd, "_LOG_TO_STDERR", True), \
              mock.patch("video_scene_frames.grab_at", side_effect=AssertionError("should not grab when nearby frame exists")), \
              contextlib.redirect_stdout(buf2):
             vd._handle_cached_archive(
-                arch, arch.name, "https://www.bilibili.com/video/BV1fc1234567?t=46",
-                46.0, as_json=True,
+                arch, arch.name, "https://www.bilibili.com/video/BV1fc1234567?t=45.6",
+                45.6, as_json=True,
             )
         r2 = json.loads(buf2.getvalue().strip())
         self.assertTrue(r2["skipped"])
-        self.assertEqual(r2["focus_time"], 46.0)
+        self.assertEqual(r2["focus_time"], 45.6)
         self.assertTrue(r2["focus_frame"])
+
+        # Case C: ?t=47.5 exceeds tightened +/-1.0s window -> triggers 1-frame refresh
+        grab_calls.clear()
+        buf3 = io.StringIO()
+        with mock.patch.object(vd, "_LOG_TO_STDERR", True), \
+             mock.patch("video_scene_frames.grab_at", side_effect=fake_grab_at), \
+             contextlib.redirect_stdout(buf3):
+            vd._handle_cached_archive(
+                arch, arch.name, "https://www.bilibili.com/video/BV1fc1234567?t=47.5",
+                47.5, as_json=True,
+            )
+        self.assertEqual(grab_calls, [[47.5]])
+        r3 = json.loads(buf3.getvalue().strip())
+        self.assertTrue(r3["focus_updated"])
+
+    def test_46_ytdlp_manual_vs_auto_subs_and_orig_lang(self):
+        # Manual English must beat auto-translated Chinese; auto orig lang preserved for non-zh/en
+        meta_man = {
+            "language": "en",
+            "http_headers": {},
+            "subtitles": {"en": [{"ext": "vtt", "url": "https://sub.example/en.vtt"}]},
+            "automatic_captions": {"zh-Hans": [{"ext": "vtt", "url": "https://sub.example/zh_auto.vtt"}]},
+        }
+        t_man = vsf.ytdlp_pick_subtitle_track(meta_man)
+        self.assertEqual(t_man["lan"], "en")
+        self.assertFalse(t_man["is_auto"])
+
+        meta_ja_auto = {
+            "language": "ja",
+            "http_headers": {},
+            "subtitles": {},
+            "automatic_captions": {
+                "ja-orig": [{"ext": "vtt", "url": "https://sub.example/ja_orig.vtt"}],
+                "es": [{"ext": "vtt", "url": "https://sub.example/es.vtt"}],
+            },
+        }
+        t_ja = vsf.ytdlp_pick_subtitle_track(meta_ja_auto)
+        self.assertEqual(t_ja["lan"], "ja-orig")
+        self.assertTrue(t_ja["is_auto"])
+
+        vtt_body = b"WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello world\n"
+        class FakeSubResp:
+            headers = {"Content-Encoding": ""}
+            def read(self):
+                return vtt_body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        with mock.patch("video_digest.urllib.request.urlopen", return_value=FakeSubResp()):
+            txt, lbl, lan, segs = vd.fetch_ytdlp_subtitles("https://youtube.com/watch?v=1", Path(self.tmp), url_meta=meta_man)
+        self.assertEqual(lbl, "平台字幕")
+        self.assertEqual(lan, "en")
+        self.assertEqual(txt, "Hello world")
+
+    def test_47_local_external_and_embedded_subtitles(self):
+        # 47a. Sidecar .srt beats embedded streams
+        vid1 = Path(self.tmp) / "lecture.mp4"
+        vid1.write_bytes(b"mp4")
+        srt1 = Path(self.tmp) / "lecture.zh.srt"
+        srt1.write_text("1\n00:00:01,000 --> 00:00:03,000\n本地外挂测试字幕\n", encoding="utf-8")
+        with mock.patch("video_scene_frames.probe", return_value={"width": 1280, "height": 720, "fps": 30.0, "duration": 20.0, "has_video": True, "media_kind": "video"}):
+            info1 = vd.gather_local(str(vid1))
+        self.assertEqual(info1["sub_src"], "本地外挂字幕")
+        self.assertEqual(info1["lan"], "zh")
+        self.assertIn("本地外挂测试字幕", info1["transcript"])
+
+        # 47b. Embedded text soft subtitle extracted while skipping hdmv_pgs_subtitle
+        vid2 = Path(self.tmp) / "movie.mkv"
+        vid2.write_bytes(b"mkv")
+        streams_json = json.dumps({
+            "streams": [
+                {"index": 2, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "chi"}},
+                {"index": 3, "codec_name": "subrip", "tags": {"language": "eng"}},
+            ]
+        })
+        vtt_out = "WEBVTT\n\n00:00:02.000 --> 00:00:04.000\nEmbedded soft caption\n"
+        def fake_vsf_run(cmd, timeout=None):
+            if cmd[0] == "ffprobe":
+                return subprocess.CompletedProcess(cmd, 0, streams_json, "")
+            return subprocess.CompletedProcess(cmd, 0, vtt_out, "")
+
+        with mock.patch("video_scene_frames.run", side_effect=fake_vsf_run):
+            txt2, lbl2, lan2, segs2 = vd.load_local_subtitles(str(vid2))
+        self.assertEqual(lbl2, "本地内封字幕")
+        self.assertEqual(lan2, "eng")
+        self.assertEqual(txt2, "Embedded soft caption")
 
 
 if __name__ == "__main__":

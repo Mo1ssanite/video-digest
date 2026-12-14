@@ -1121,6 +1121,73 @@ class TestV102Enhancements(VideoDigestTestBase):
             info_nosub, _ = vd.gather_bili("https://www.bilibili.com/video/BV1dm1234567", cookie="")
         self.assertEqual(len(info_nosub["danmaku_peaks"]), 5)
 
+    def test_44_multilang_transcript_and_ass_parser(self):
+        en_segs = [
+            (0.0, 2.5, "Welcome to our architecture walkthrough"),
+            (2.5, 5.2, "covering streaming caches and queues"),
+            (5.2, 8.0, "let us inspect the throughput curve."),
+        ]
+        en_blocks = bc.format_transcript_blocks(en_segs)
+        self.assertEqual(len(en_blocks), 1)
+        en_text = en_blocks[0]["text"]
+        self.assertNotIn("，", en_text)
+        self.assertNotIn("。", en_text)
+        self.assertIn("walkthrough covering", en_text)
+
+        zh_segs = [
+            (0.0, 3.0, "这是一段用于测试中文分句和全角标点的字幕内容"),
+            (3.0, 6.0, "当累计字数超过二十二个字时应当自动补上中文逗号"),
+        ]
+        zh_blocks = bc.format_transcript_blocks(zh_segs)
+        self.assertTrue("，" in zh_blocks[0]["text"] or "。" in zh_blocks[0]["text"])
+
+        ass_raw = (
+            "[Script Info]\nTitle: Demo\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+            "Dialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8}First\\Nline\n"
+            "Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Second line\n"
+        )
+        parsed_ass = bc.parse_subtitle_text(ass_raw, ".ass")
+        self.assertEqual(len(parsed_ass), 2)
+        self.assertEqual(parsed_ass[0][2], "First line")
+        self.assertEqual(parsed_ass[1][2], "Second line")
+
+    def test_45_wbi_v2_chapter_reuse_and_dynamic_single_high(self):
+        # Dynamic single-high cost model: 32MB high stream with 40 frames beats 15MB low + 40 seeks
+        self.assertTrue(bc.should_prefer_single_high(15 * 1024 * 1024, 32 * 1024 * 1024, est_frames=40))
+        # Large 120MB video stays dual-stream Range
+        self.assertFalse(bc.should_prefer_single_high(15 * 1024 * 1024, 120 * 1024 * 1024, est_frames=40))
+
+        # gather_bili reuses single wbi/v2 response for both subtitles & chapters
+        wbi_calls = []
+        sub_json = {"body": [{"from": 1.0, "to": 4.0, "content": "测试字幕"}]}
+        def fake_wbi(base_url, params, cookie="", **kw):
+            wbi_calls.append(base_url)
+            if "wbi/v2" in base_url:
+                return {
+                    "code": 0,
+                    "data": {
+                        "subtitle": {"subtitles": [{"lan": "ai-zh", "subtitle_url": "https://sub.example/111?cid=222"}]},
+                        "view_points": [{"from": 0, "to": 60, "content": "合并章节"}],
+                    },
+                }
+            return {"code": -404}
+
+        fake_view = {
+            "aid": 1, "cid": 222, "title": "合并wbi测试", "duration": 120,
+            "owner": {"name": "UP", "mid": 99},
+            "pages": [{"page": 1, "cid": 222, "part": "P1", "duration": 120}],
+        }
+        with mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.wbi_api", side_effect=fake_wbi), \
+             mock.patch("bili_common.fetch_subtitle_segments", return_value=[(1.0, 4.0, "测试字幕")]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]):
+            info, _ = vd.gather_bili("https://www.bilibili.com/video/BV1wb1234567", cookie="")
+        self.assertEqual(len([u for u in wbi_calls if "wbi/v2" in u]), 1)
+        self.assertEqual(len(info["chapters"]), 1)
+        self.assertEqual(info["chapters"][0]["title"], "合并章节")
+
 
 if __name__ == "__main__":
     unittest.main()

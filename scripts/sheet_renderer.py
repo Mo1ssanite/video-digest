@@ -32,11 +32,43 @@ def _frame_signature(path, size=(16, 16)):
         return None
 
 
-def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=6, log_fn=None):
+def _sig_diff_metrics(sig_a: bytes, sig_b: bytes):
+    """Compute (global_mean_abs_diff, max_4x4_block_mean_diff) on 16x16 grayscale signatures."""
+    n = min(len(sig_a), len(sig_b))
+    if n <= 0:
+        return 0.0, 0.0
+    diffs = [abs(a - b) for a, b in zip(sig_a, sig_b)]
+    global_diff = sum(diffs) / float(n)
+    if len(sig_a) == 256 and len(sig_b) == 256:
+        max_blk = 0.0
+        for by in range(4):
+            y0 = by * 4
+            for bx in range(4):
+                x0 = bx * 4
+                blk_sum = 0
+                for dy in range(4):
+                    row_off = (y0 + dy) * 16 + x0
+                    blk_sum += sum(diffs[row_off:row_off + 4])
+                blk_mean = blk_sum / 16.0
+                if blk_mean > max_blk:
+                    max_blk = blk_mean
+        return global_diff, max_blk
+    return global_diff, global_diff
+
+
+def dedupe_frames(
+    frames,
+    threshold=1.5,
+    keep_at_least=4,
+    max_keep=None,
+    window=6,
+    log_fn=None,
+    local_block_threshold=12.0,
+):
     """
     Mark representative frames using a sliding window of recent kept signatures
-    (suppresses A -> B -> A talking-head repetition; never deletes files on disk).
-    Returns (kept_frames, skipped_frames).
+    (suppresses A -> B -> A talking-head repetition while protecting local 4x4 slide/UI edits;
+    never deletes files on disk). Returns (kept_frames, skipped_frames).
     """
     if len(frames) < 2:
         return list(frames), []
@@ -49,12 +81,14 @@ def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=
         sig = _frame_signature(path)
         dup = False
         if sig is not None and recent_sigs:
-            min_diff = min(
-                sum(abs(a - b) for a, b in zip(sig, prev_sig)) / len(sig)
-                for prev_sig in recent_sigs
-                if len(prev_sig) == len(sig)
+            dup = any(
+                (g_diff < threshold and b_diff < local_block_threshold)
+                for g_diff, b_diff in (
+                    _sig_diff_metrics(sig, prev_sig)
+                    for prev_sig in recent_sigs
+                    if len(prev_sig) == len(sig)
+                )
             )
-            dup = min_diff < threshold
         if dup:
             skipped.append((t, path))
         else:

@@ -78,9 +78,89 @@ def ytdlp_meta(url, timeout=45, run_fn=None) -> dict:
             "formats": d.get("formats") if isinstance(d.get("formats"), list) else [],
             "http_headers": d.get("http_headers") if isinstance(d.get("http_headers"), dict) else {},
             "extractor_key": str(d.get("extractor_key") or d.get("extractor") or "").strip(),
+            "language": str(d.get("language") or "").strip(),
+            "subtitles": d.get("subtitles") if isinstance(d.get("subtitles"), dict) else {},
+            "automatic_captions": d.get("automatic_captions") if isinstance(d.get("automatic_captions"), dict) else {},
         }
     except Exception:
         return {}
+
+
+def _pick_track_from_bucket(bucket: dict, lang_prefs: list):
+    if not isinstance(bucket, dict) or not bucket:
+        return None
+    keys = list(bucket.keys())
+
+    def _find_key(pref: str):
+        p = pref.lower()
+        for k in keys:
+            if k.lower() == p:
+                return k
+        for k in keys:
+            if k.lower().startswith(p + "-"):
+                return k
+        return None
+
+    ordered_keys = []
+    for pref in lang_prefs:
+        if pref == "*":
+            ordered_keys.extend(keys)
+            continue
+        k = _find_key(pref)
+        if k and k not in ordered_keys:
+            ordered_keys.append(k)
+
+    for k in ordered_keys:
+        tracks = bucket.get(k)
+        if not isinstance(tracks, list):
+            continue
+        # Prefer vtt/srt with direct http(s) URL
+        cands = [
+            tr for tr in tracks
+            if isinstance(tr, dict) and str(tr.get("url") or "").startswith(("http://", "https://"))
+        ]
+        if not cands:
+            continue
+        cands.sort(key=lambda tr: 0 if str(tr.get("ext") or "").lower() == "vtt" else (1 if str(tr.get("ext") or "").lower() == "srt" else 2))
+        chosen = cands[0]
+        ext = str(chosen.get("ext") or "").lower()
+        if ext in ("vtt", "srt", "ass", "ssa"):
+            return {"lan": k, "url": chosen["url"], "ext": ext}
+    return None
+
+
+def ytdlp_pick_subtitle_track(raw_meta: dict):
+    """Select best subtitle track: manual subtitles strictly before auto-captions, preserving original language."""
+    if not isinstance(raw_meta, dict):
+        return None
+    orig_lang = str(raw_meta.get("language") or "").strip().lower()
+    orig_base = orig_lang.split("-", 1)[0] if orig_lang else ""
+    hdrs = raw_meta.get("http_headers") if isinstance(raw_meta.get("http_headers"), dict) else {}
+
+    manual_prefs = ["zh-Hans", "zh-CN", "zh", "en", "en-US", "en-GB"]
+    if orig_base and orig_base not in ("zh", "en"):
+        manual_prefs.extend([orig_lang, orig_base])
+    manual_prefs.append("*")
+
+    man = _pick_track_from_bucket(raw_meta.get("subtitles") or {}, manual_prefs)
+    if man:
+        man["is_auto"] = False
+        man["headers"] = hdrs
+        return man
+
+    auto_prefs = []
+    if orig_base:
+        auto_prefs.extend([f"{orig_base}-orig", orig_lang, orig_base])
+    if not orig_base or orig_base == "zh":
+        auto_prefs.extend(["zh-Hans", "zh-CN", "zh"])
+    auto_prefs.extend(["en-orig", "en", "en-US", "en-GB", "*"])
+
+    auto = _pick_track_from_bucket(raw_meta.get("automatic_captions") or {}, auto_prefs)
+    if auto:
+        auto["is_auto"] = True
+        auto["headers"] = hdrs
+        return auto
+    return None
 
 
 def ytdlp_format_headers(headers_dict) -> str:
@@ -194,7 +274,21 @@ def ytdlp_pick_streams(raw_meta: dict):
     est_low = _ytdlp_est_bytes(low, dur)
     est_high = _ytdlp_est_bytes(high, dur)
     same_stream = low_url == high_url
-    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream)
+    if dur <= 15.0:
+        est_frames = 8
+    elif dur <= 30.0:
+        est_frames = 12
+    elif dur <= 60.0:
+        est_frames = 18
+    elif dur <= 1200.0:
+        est_frames = 40
+    elif dur <= 2700.0:
+        est_frames = 54
+    elif dur <= 5400.0:
+        est_frames = 72
+    else:
+        est_frames = 90
+    prefer_single_high = bc.should_prefer_single_high(est_low, est_high, same_stream=same_stream, est_frames=est_frames)
 
     def _fmt_q(f):
         w, h = int(f.get("width") or 0), int(f.get("height") or 0)

@@ -904,6 +904,61 @@ class TestLongVideoOptimization(VideoDigestTestBase):
         self.assertEqual(fres["matches"][0]["t"], 41.5)
         self.assertEqual(fres["matches"][0]["segment_start"], 40.0)
 
+    def test_48_portrait_scan_and_local_block_dedupe_guard(self):
+        from PIL import Image
+        import numpy as np
+
+        # 48a. Portrait video invokes scan_scores with width=144, height=256
+        p_mp4 = Path(self.tmp) / "portrait_scan.mp4"
+        p_mp4.write_bytes(b"mock")
+        scan_dims = []
+        def fake_scan(path, fps=3.0, width=256, height=144, **kw):
+            scan_dims.append((width, height))
+            t = np.linspace(0.5, 10.0, 20, dtype=np.float32)
+            s = np.full(20, 5.0, dtype=np.float32)
+            a = np.full(20, 0.3, dtype=np.float32)
+            return s, t, a
+
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("video_scene_frames.probe", return_value={"width": 1080, "height": 1920, "fps": 30.0, "duration": 10.0, "has_video": True, "media_kind": "video"}), \
+             mock.patch("video_scene_frames.scan_scores", side_effect=fake_scan):
+            vsf.process(str(p_mp4), self.out_dir, dry=True)
+        self.assertEqual(scan_dims, [(144, 256)])
+
+        # 48b. Local 4x4 block edit inside mostly static slide must NOT be deduped, while uniform tiny jitter IS deduped
+        ddir = Path(self.tmp) / "dedupe_local"
+        ddir.mkdir(parents=True, exist_ok=True)
+        f1 = ddir / "f1.png"
+        f2 = ddir / "f2.png"
+        f3 = ddir / "f3.png"
+        base = np.full((64, 64, 3), 20, dtype=np.uint8)
+        Image.fromarray(base).save(f1)
+        jitter = np.full((64, 64, 3), 21, dtype=np.uint8)
+        Image.fromarray(jitter).save(f2)
+        popup = base.copy()
+        popup[0:16, 0:16] = 180  # 1/16 area bright popup: global diff ~10, wait keep <1.5 global -> use delta=20 on 1/16 -> 1.25 global!
+        popup = base.copy()
+        popup[0:16, 0:16] = 40  # global diff = 20 / 16 = 1.25 < 1.5, local 4x4 block diff = 20.0 >= 12.0
+        Image.fromarray(popup).save(f3)
+
+        kept, skipped = vsf.dedupe_frames([(1.0, str(f1)), (2.0, str(f2)), (3.0, str(f3))], keep_at_least=1)
+        kept_files = [fp for _, fp in kept]
+        skipped_files = [fp for _, fp in skipped]
+        self.assertIn(str(f1), kept_files)
+        self.assertIn(str(f2), skipped_files)
+        self.assertIn(str(f3), kept_files)
+
+    def test_49_long_video_compact_sections_in_json(self):
+        secs = [
+            {"start": 0.0, "end": 600.0, "label": "开场与背景", "line_start": 25, "line_end": 120, "frame_count": 12, "sheets": ["sheet_01.jpg"]},
+            {"start": 600.0, "end": 1300.0, "label": "核心实现", "line_start": 122, "line_end": 260, "frame_count": 15, "sheets": ["sheet_02.jpg"]},
+        ]
+        compact = vd._compact_sections(secs)
+        self.assertEqual(len(compact), 2)
+        self.assertEqual(compact[0]["lines"], "L25-L120")
+        self.assertEqual(compact[1]["sheets"], ["sheet_02.jpg"])
+        self.assertEqual(vd._compact_sections([]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

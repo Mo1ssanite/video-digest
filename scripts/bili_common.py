@@ -847,6 +847,8 @@ def playurl_dash(bvid, cid, cookie="", qn=1080):
 SINGLE_HIGH_MAX_BYTES = 12 * 1024 * 1024
 CLOSE_SIZE_MAX_BYTES = 20 * 1024 * 1024
 CLOSE_SIZE_RATIO = 1.4
+DYNAMIC_SINGLE_HIGH_MAX_BYTES = 45 * 1024 * 1024
+SEEK_OVERHEAD_PER_FRAME_BYTES = 600 * 1024
 
 
 def estimate_dash_bytes(stream_dict: dict, duration: float):
@@ -863,7 +865,7 @@ def estimate_dash_bytes(stream_dict: dict, duration: float):
     return int(bw * dur / 8.0)
 
 
-def should_prefer_single_high(size_low, size_high, same_stream: bool = False) -> bool:
+def should_prefer_single_high(size_low, size_high, same_stream: bool = False, est_frames=None) -> bool:
     """Return True when directly downloading the high stream once beats low-res probe + Range seeks."""
     if same_stream:
         return True
@@ -880,6 +882,14 @@ def should_prefer_single_high(size_low, size_high, same_stream: bool = False) ->
         return True
     if sz_h > 0 and sz_l > 0 and sz_h <= CLOSE_SIZE_MAX_BYTES and sz_h <= sz_l * CLOSE_SIZE_RATIO:
         return True
+    try:
+        nf = int(est_frames) if est_frames is not None else 0
+    except (TypeError, ValueError):
+        nf = 0
+    if nf > 0 and sz_h > 0 and sz_l > 0 and sz_h <= DYNAMIC_SINGLE_HIGH_MAX_BYTES:
+        est_dual = sz_l + nf * SEEK_OVERHEAD_PER_FRAME_BYTES
+        if sz_h <= est_dual * 1.15:
+            return True
     return False
 
 
@@ -1031,6 +1041,60 @@ def parse_vtt_srt(text: str):
     return segs
 
 
+def _parse_ass_ts(ts_str: str) -> float:
+    parts = ts_str.strip().replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    return float(ts_str)
+
+
+_ASS_STYLE_RE = re.compile(r"\{[^}]*\}")
+
+
+def parse_ass_ssa(text: str) -> list:
+    """Parse ASS/SSA subtitle Dialogue lines into [(start, end, clean_text)]."""
+    if not text:
+        return []
+    segs = []
+    for raw_ln in text.lstrip("\ufeff").splitlines():
+        ln = raw_ln.strip()
+        if not ln.lower().startswith("dialogue:"):
+            continue
+        body = ln.split(":", 1)[1].lstrip()
+        # ASS Dialogue has 9 comma-separated header fields before Text
+        parts = body.split(",", 9)
+        if len(parts) < 10:
+            continue
+        try:
+            start = _parse_ass_ts(parts[1])
+            end = _parse_ass_ts(parts[2])
+        except Exception:
+            continue
+        if end <= start:
+            end = start + 1.0
+        txt = _ASS_STYLE_RE.sub("", parts[9])
+        txt = txt.replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+        txt = re.sub(r"\s+", " ", txt).strip()
+        if not txt:
+            continue
+        if segs and segs[-1][2] == txt and abs(start - segs[-1][0]) < 0.8:
+            segs[-1] = (segs[-1][0], max(segs[-1][1], end), txt)
+            continue
+        segs.append((start, end, txt))
+    segs.sort(key=lambda x: x[0])
+    return segs
+
+
+def parse_subtitle_text(text: str, ext: str = "") -> list:
+    """Dispatch VTT/SRT vs ASS/SSA subtitle parsing."""
+    ext_low = str(ext or "").strip().lower()
+    if ext_low in (".ass", ".ssa") or (not ext_low and "[Script Info]" in (text or "")[:800]):
+        return parse_ass_ssa(text)
+    return parse_vtt_srt(text)
+
+
 _PUNCT_ALL = "。！？!?；;…，,、：:."
 
 
@@ -1102,10 +1166,79 @@ def _needs_space(prev_tail: str, cur_head: str) -> bool:
     return prev_tail.isascii() and prev_tail.isalnum() and cur_head.isascii() and cur_head.isalnum()
 
 
+_CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _is_cjk_heavy(text: str) -> bool:
+    non_ws = re.sub(r"\s+", "", str(text or ""))
+    if not non_ws:
+        return True
+    cjk_cnt = len(_CJK_CHAR_RE.findall(non_ws))
+    return (cjk_cnt / float(len(non_ws))) >= 0.25
+
+
+def join_subtitle_text(segs) -> str:
+    """Join subtitle segments cleanly, inserting spaces between ASCII/Latin words."""
+    buf = []
+    for seg in (segs or []):
+        txt = str(seg[2] if isinstance(seg, (list, tuple)) and len(seg) >= 3 else (seg.get("content") or seg.get("text") or "") if isinstance(seg, dict) else "").strip()
+        if not txt:
+            continue
+        if buf and (_needs_space(buf[-1][-1:], txt[:1]) or (buf[-1][-1:] in ",.!?;:" and txt[:1].isascii() and txt[:1].isalnum())):
+            buf.append(" ")
+        buf.append(txt)
+    return "".join(buf)
+
+
 def format_transcript_blocks(segs, comma_at=22, stop_at=48, para_chars=220, para_gap=2.0) -> list:
     """Format timed subtitle segments into structured blocks with start/end timestamps."""
     if not segs:
         return []
+    sample_text = "".join(str(s[2] or "") for s in segs[:40])
+    is_cjk = _is_cjk_heavy(sample_text)
+
+    if not is_cjk:
+        blocks = []
+        buf = []
+        buf_start = segs[0][0]
+        buf_end = segs[0][1]
+        para_chars_acc = 0
+        prev_end = segs[0][1]
+        eff_para_chars = max(int(para_chars or 220), 520)
+
+        def _flush_non_cjk():
+            nonlocal buf, para_chars_acc
+            text = re.sub(r"\s+", " ", "".join(buf)).strip()
+            if text:
+                blocks.append({
+                    "start": round(float(buf_start), 2),
+                    "end": round(float(buf_end), 2),
+                    "text": "[%s] %s" % (_mmss(buf_start), text),
+                })
+            buf, para_chars_acc = [], 0
+
+        for i, (f, t, c) in enumerate(segs):
+            c_clean = str(c or "").strip()
+            if not c_clean:
+                continue
+            gap = f - prev_end if i else 0.0
+            tail_char = buf[-1][-1:] if buf else ""
+            if i and (
+                gap >= max(para_gap, 2.5)
+                or para_chars_acc >= eff_para_chars
+                or (para_chars_acc >= 320 and tail_char in ".?!")
+            ):
+                _flush_non_cjk()
+                buf_start = f
+            if buf and not buf[-1].endswith((" ", "\t")):
+                buf.append(" ")
+            buf.append(c_clean)
+            buf_end = t
+            para_chars_acc += len(c_clean)
+            prev_end = t
+        _flush_non_cjk()
+        return blocks
+
     blocks = []
     buf = []
     buf_start = segs[0][0]
@@ -1552,6 +1685,22 @@ def wbi_api(base_url: str, params: dict, cookie: str = "", retries=2, timeout=25
     return api(f"{base_url}{sep}{qs}", cookie=cookie, retries=retries, timeout=timeout)
 
 
+def parse_chapters_from_player_data(data: dict) -> list:
+    """Parse view_points chapters from a Bilibili x/player/wbi/v2 data dict."""
+    vps = (data or {}).get("view_points") or []
+    out = []
+    for vp in vps:
+        if not isinstance(vp, dict):
+            continue
+        title = str(vp.get("content") or vp.get("title") or "").strip()
+        f = float(vp.get("from") or 0)
+        t = float(vp.get("to") or 0)
+        if title or t > f:
+            out.append({"from": f, "to": t, "title": title})
+    out.sort(key=lambda x: x["from"])
+    return out
+
+
 def get_chapters(bvid, cid, cookie=""):
     """Fetch Bilibili view_points (video chapters). Returns sorted list of {from, to, title}."""
     if not bvid or not cid:
@@ -1566,18 +1715,7 @@ def get_chapters(bvid, cid, cookie=""):
         )
         if not isinstance(d, dict) or d.get("code") != 0:
             return []
-        vps = (d.get("data") or {}).get("view_points") or []
-        out = []
-        for vp in vps:
-            if not isinstance(vp, dict):
-                continue
-            title = str(vp.get("content") or vp.get("title") or "").strip()
-            f = float(vp.get("from") or 0)
-            t = float(vp.get("to") or 0)
-            if title or t > f:
-                out.append({"from": f, "to": t, "title": title})
-        out.sort(key=lambda x: x["from"])
-        return out
+        return parse_chapters_from_player_data(d.get("data") or {})
     except Exception:
         return []
 
@@ -2030,14 +2168,14 @@ def _pick_valid_subtitle(subs: list, marker: str, cookie: str, dur_val: float, a
                             warn_fn,
                         )
                         continue
-                text = "".join(x[2] for x in segs)
+                text = join_subtitle_text(segs)
                 if text:
                     return text, label, lan, segs
                 jitter(0.4, 1.0)
     return None
 
 
-def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.0):
+def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.0, player_v2_out=None):
     """Fetch Bilibili subtitles: prioritize wbi/v2 with early stop on authoritative empty, fallback to player/v2."""
     if not cid:
         return "", "无字幕", "", []
@@ -2055,6 +2193,8 @@ def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.
 
         wbi_ok = isinstance(d_wbi, dict) and d_wbi.get("code") == 0
         if wbi_ok:
+            if isinstance(player_v2_out, dict):
+                player_v2_out["wbi_data"] = d_wbi.get("data") or {}
             subs = ((d_wbi.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
             if subs:
                 picked = _pick_valid_subtitle(

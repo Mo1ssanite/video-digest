@@ -22,6 +22,8 @@ import sys
 import tempfile
 import time
 import urllib.parse
+import urllib.request
+import zlib
 from datetime import datetime
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,9 +69,15 @@ def gather_bili(
     up_mid = owner.get("mid")
     desc = (view.get("desc") or "").strip()
 
-    text, src_label, lan, segs = bc.get_subtitles_full(
-        bvid, cid, aid, cookie, warn_fn=log, duration=duration
-    )
+    player_cache = {}
+    try:
+        text, src_label, lan, segs = bc.get_subtitles_full(
+            bvid, cid, aid, cookie, warn_fn=log, duration=duration, player_v2_out=player_cache
+        )
+    except TypeError:
+        text, src_label, lan, segs = bc.get_subtitles_full(
+            bvid, cid, aid, cookie, warn_fn=log, duration=duration
+        )
     if not text and cid and enable_whisper:
         log("[字幕] 平台无可用字幕，尝试 faster-whisper 转录...")
         got, w_segs, w_lan, err = bc.whisper_transcribe(
@@ -86,7 +94,13 @@ def gather_bili(
         else:
             log("[字幕] Whisper 未成功: %s" % err)
 
-    chapters = bc.get_chapters(bvid, cid, cookie) if include_summary else []
+    if include_summary:
+        if "wbi_data" in player_cache:
+            chapters = bc.parse_chapters_from_player_data(player_cache["wbi_data"])
+        else:
+            chapters = bc.get_chapters(bvid, cid, cookie)
+    else:
+        chapters = []
     official_summary = bc.get_official_summary(bvid, cid, up_mid, cookie) if include_summary else None
     comment_timeline = []
     comments = []
@@ -144,61 +158,199 @@ def gather_bili(
     return info, view
 
 
-def fetch_ytdlp_subtitles(url, workdir, timeout=60):
-    """Try downloading platform/auto subtitles via yt-dlp without downloading video."""
+def _decode_http_bytes(data: bytes, content_encoding: str = "") -> str:
+    ce = str(content_encoding or "").lower()
+    if ce == "gzip" or data[:2] == b"\x1f\x8b":
+        try:
+            data = zlib.decompress(data, 16 + zlib.MAX_WBITS)
+        except Exception:
+            pass
+    elif ce == "deflate":
+        for wb in (-zlib.MAX_WBITS, zlib.MAX_WBITS):
+            try:
+                data = zlib.decompress(data, wb)
+                break
+            except Exception:
+                continue
+    return data.decode("utf-8", errors="replace")
+
+
+def fetch_ytdlp_subtitles(url, workdir, timeout=60, url_meta=None):
+    """Fetch platform/auto subtitles via yt-dlp: strictly prefer manual subs over auto-captions and keep orig lang."""
+    if isinstance(url_meta, dict) and hasattr(vsf, "ytdlp_pick_subtitle_track"):
+        track = vsf.ytdlp_pick_subtitle_track(url_meta)
+        if isinstance(track, dict) and track.get("url"):
+            try:
+                hdrs = dict(track.get("headers") or {})
+                hdrs.setdefault("User-Agent", bc.UA)
+                req = urllib.request.Request(track["url"], headers=hdrs)
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    raw = _decode_http_bytes(resp.read(), resp.headers.get("Content-Encoding") or "")
+                segs = bc.parse_subtitle_text(raw, "." + str(track.get("ext") or "vtt"))
+                if segs:
+                    label = "AI字幕" if track.get("is_auto") else "平台字幕"
+                    return bc.join_subtitle_text(segs), label, str(track.get("lan") or ""), segs
+            except Exception:
+                pass
+
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     tmpl = str(workdir / "sub.%(ext)s")
-    cmd = [
-        "yt-dlp",
-        "--skip-download",
-        "--write-subs",
-        "--write-auto-subs",
-        "--sub-langs", "zh-Hans,zh-CN,zh,en.*,en",
-        "--sub-format", "vtt/srt/best",
-        "--no-playlist",
-        "--no-warnings",
-        "-o", tmpl,
-        str(url),
-    ]
+
+    def _run_yt_sub(is_auto: bool, langs: str):
+        for old_f in workdir.glob("sub.*"):
+            try:
+                old_f.unlink()
+            except OSError:
+                pass
+        cmd = [
+            "yt-dlp",
+            "--skip-download",
+            "--write-auto-subs" if is_auto else "--write-subs",
+            "--sub-langs", langs,
+            "--sub-format", "vtt/srt/ass/best",
+            "--no-playlist",
+            "--no-warnings",
+            "-o", tmpl,
+            str(url),
+        ]
+        try:
+            r = vsf.run(cmd, timeout=timeout)
+        except Exception:
+            return None
+        if r.returncode != 0 and not list(workdir.glob("sub.*")):
+            return None
+        sub_files = [
+            p for p in workdir.glob("sub.*")
+            if p.suffix.lower() in (".vtt", ".srt", ".ass", ".ssa") and p.stat().st_size > 0
+        ]
+        if not sub_files:
+            return None
+
+        def _sub_rank(p: Path):
+            name = p.name.lower()
+            is_zh = any(k in name for k in (".zh-hans.", ".zh-cn.", ".zh."))
+            is_en = ".en." in name or ".en-" in name
+            ext_pri = 0 if p.suffix.lower() == ".vtt" else (1 if p.suffix.lower() == ".srt" else 2)
+            return (0 if is_zh else (1 if is_en else 2), ext_pri, p.name)
+
+        chosen = sorted(sub_files, key=_sub_rank)[0]
+        try:
+            raw = chosen.read_text(encoding="utf-8", errors="replace")
+        except Exception:
+            return None
+        segs = bc.parse_subtitle_text(raw, chosen.suffix.lower())
+        if not segs:
+            return None
+        parts = chosen.stem.split(".")
+        lan = parts[-1] if len(parts) >= 2 else ""
+        label = "AI字幕" if is_auto else "平台字幕"
+        return bc.join_subtitle_text(segs), label, lan, segs
+
+    man_res = _run_yt_sub(False, "zh-Hans,zh-CN,zh,en.*,en,ja,ko,de,fr,es")
+    if man_res:
+        return man_res
+    orig_l = str((url_meta or {}).get("language") or "").strip() if isinstance(url_meta, dict) else ""
+    auto_langs = f"{orig_l}-orig,{orig_l},zh-Hans,zh-CN,zh,en-orig,en.*,en,ja,ko" if orig_l else "zh-Hans,zh-CN,zh,en-orig,en.*,en,ja,ko"
+    auto_res = _run_yt_sub(True, auto_langs)
+    if auto_res:
+        return auto_res
+    return "", "无字幕", "", []
+
+
+_TEXT_SUB_CODECS = {"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text", "utf8"}
+
+
+def _lang_priority(lan: str) -> int:
+    s = str(lan or "").strip().lower()
+    if s.startswith(("zh", "chs", "cht", "chi", "zho", "sc", "tc")):
+        return 0
+    if s.startswith(("en", "eng")):
+        return 1
+    if not s:
+        return 2
+    return 3
+
+
+def load_local_subtitles(media_path, log_fn=None):
+    """Discover sidecar (.srt/.vtt/.ass/.ssa) or embedded text subtitle streams locally."""
+    lp = Path(str(media_path))
+    if not lp.is_file():
+        return "", "", "", []
+
+    # 1. Sidecar subtitle files matching <stem>.*.(srt|vtt|ass|ssa)
+    parent = lp.parent
+    stem_low = lp.stem.lower()
+    sidecars = []
     try:
-        r = vsf.run(cmd, timeout=timeout)
-    except FileNotFoundError:
-        return "", "无字幕", "", []
+        for cand in parent.iterdir():
+            if not cand.is_file() or cand.stat().st_size <= 0:
+                continue
+            suf = cand.suffix.lower()
+            if suf not in (".srt", ".vtt", ".ass", ".ssa"):
+                continue
+            c_stem = cand.stem.lower()
+            if c_stem == stem_low:
+                lan = ""
+            elif c_stem.startswith(stem_low + "."):
+                lan = cand.stem[len(lp.stem) + 1:].strip()
+            else:
+                continue
+            ext_pri = 0 if suf in (".vtt", ".srt") else 1
+            sidecars.append((_lang_priority(lan), ext_pri, cand.name, cand, lan, suf))
     except Exception:
-        return "", "无字幕", "", []
+        sidecars = []
 
-    if r.returncode != 0 and not list(workdir.glob("sub.*")):
-        return "", "无字幕", "", []
+    for _lp, _ep, _nm, cand, lan, suf in sorted(sidecars):
+        try:
+            raw = cand.read_text(encoding="utf-8", errors="replace")
+            segs = bc.parse_subtitle_text(raw, suf)
+            if segs:
+                if log_fn:
+                    log_fn(f"[字幕] 读取本地外挂字幕: {cand.name}")
+                return bc.join_subtitle_text(segs), "本地外挂字幕", lan, segs
+        except Exception:
+            continue
 
-    sub_files = [
-        p for p in workdir.glob("sub.*")
-        if p.suffix.lower() in (".vtt", ".srt") and p.stat().st_size > 0
-    ]
-    if not sub_files:
-        return "", "无字幕", "", []
-
-    def _sub_rank(p: Path):
-        name = p.name.lower()
-        is_zh = any(k in name for k in (".zh-hans.", ".zh-cn.", ".zh."))
-        is_en = ".en." in name or ".en-" in name
-        ext_pri = 0 if p.suffix.lower() == ".vtt" else 1
-        return (0 if is_zh else (1 if is_en else 2), ext_pri, p.name)
-
-    chosen = sorted(sub_files, key=_sub_rank)[0]
+    # 2. Embedded text soft-subtitle stream via ffprobe + ffmpeg
+    if lp.suffix.lower() in vsf.ys.DIRECT_AUDIO_EXTS:
+        return "", "", "", []
     try:
-        raw = chosen.read_text(encoding="utf-8", errors="replace")
+        r = vsf.run([
+            "ffprobe", "-v", "error", "-select_streams", "s",
+            "-show_entries", "stream=index,codec_name:stream_tags=language,title",
+            "-of", "json", str(lp),
+        ], timeout=20)
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return "", "", "", []
+        d = json.loads(r.stdout)
+        streams = []
+        for st in (d.get("streams") or []):
+            if not isinstance(st, dict):
+                continue
+            cname = str(st.get("codec_name") or "").strip().lower()
+            if cname not in _TEXT_SUB_CODECS:
+                continue
+            idx = st.get("index")
+            if idx is None:
+                continue
+            tags = st.get("tags") if isinstance(st.get("tags"), dict) else {}
+            lan = str(tags.get("language") or "").strip()
+            streams.append((_lang_priority(lan), int(idx), lan))
+        for _lp, st_idx, lan in sorted(streams):
+            r_ext = vsf.run([
+                "ffmpeg", "-v", "error", "-i", str(lp),
+                "-map", f"0:{st_idx}", "-f", "webvtt", "pipe:1",
+            ], timeout=30)
+            if r_ext.returncode == 0 and (r_ext.stdout or "").strip():
+                segs = bc.parse_vtt_srt(r_ext.stdout)
+                if segs:
+                    if log_fn:
+                        log_fn(f"[字幕] 提取本地内封软字幕流 #{st_idx}（{lan or 'und'}）")
+                    return bc.join_subtitle_text(segs), "本地内封字幕", lan, segs
     except Exception:
-        return "", "无字幕", "", []
-
-    segs = bc.parse_vtt_srt(raw)
-    if not segs:
-        return "", "无字幕", "", []
-
-    parts = chosen.stem.split(".")
-    lan = parts[-1] if len(parts) >= 2 else ""
-    text = "".join(s[2] for s in segs)
-    return text, "平台字幕", lan, segs
+        pass
+    return "", "", "", []
 
 
 def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=None):
@@ -210,8 +362,10 @@ def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=
         or (not meta and Path(str(path)).suffix.lower() in vsf.ys.DIRECT_AUDIO_EXTS)
     )
     default_sub = "无字幕（本地音频）" if is_audio else "无字幕（本地文件）"
-    text, src_label, lan, segs = "", default_sub, "", []
-    if enable_whisper:
+    text, src_label, lan, segs = load_local_subtitles(path, log_fn=log)
+    if not text:
+        text, src_label, lan, segs = "", default_sub, "", []
+    if not text and enable_whisper:
         got, w_segs, w_lan, err = bc.whisper_transcribe_file(
             path,
             duration=duration,
@@ -593,6 +747,24 @@ def render_md(info, frames, points):
     return "\n".join(lines)
 
 
+def _compact_sections(sections: list) -> list:
+    """Return compact navigation section pointers for long-video --json output."""
+    out = []
+    for sec in (sections or []):
+        if not isinstance(sec, dict):
+            continue
+        l0, l1 = sec.get("line_start"), sec.get("line_end")
+        out.append({
+            "start": sec.get("start"),
+            "end": sec.get("end"),
+            "label": sec.get("label") or "",
+            "lines": f"L{l0}-L{l1}" if (l0 and l1) else "",
+            "frame_count": int(sec.get("frame_count") or 0),
+            "sheets": list(sec.get("sheets") or []),
+        })
+    return out
+
+
 def _emit_json(payload: dict):
     print(json.dumps(payload, ensure_ascii=False))
 
@@ -920,7 +1092,10 @@ def main():
                     log("[1/3] 获取链接元数据与平台字幕...")
                     url_meta = vsf.ytdlp_meta(src)
                     folder_name = vsf.url_folder_name(src, url_meta)
-                    text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
+                    try:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs", url_meta=url_meta)
+                    except TypeError:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
                     probe_dir_pre = out_root / folder_name
                     if not a.force and bc.already_processed(probe_dir_pre):
@@ -1143,6 +1318,7 @@ def main():
                 "pages": info.get("pages") or [],
                 "is_long_video": bool(info.get("sections")),
                 "sections_count": len(info.get("sections") or []),
+                "sections": _compact_sections(info.get("sections") or []),
                 "chapters_count": len(info.get("chapters") or []),
                 "comment_timeline_count": len(info.get("comment_timeline") or []),
                 "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
@@ -1214,7 +1390,7 @@ def _handle_cached_archive(
     if can_grab_focus:
         existing = vsf._collect_existing_frames(probe_dir, old_meta)
         nearest = min(existing, key=lambda item: abs(item[0] - valid_focus)) if existing else None
-        if nearest is not None and abs(nearest[0] - valid_focus) <= 3.0:
+        if nearest is not None and abs(nearest[0] - valid_focus) <= 1.0:
             log("[跳过] 已有档案（已含 %.1fs 附近帧）：%s" % (valid_focus, probe_dir))
             if as_json:
                 _emit_skip_json(
@@ -1287,6 +1463,7 @@ def _handle_cached_archive(
                         "pages": old_info.get("pages") or [],
                         "is_long_video": bool(old_info.get("sections")),
                         "sections_count": len(old_info.get("sections") or []),
+                        "sections": _compact_sections(old_info.get("sections") or []),
                         "chapters_count": len(old_info.get("chapters") or []),
                         "comment_timeline_count": len(old_info.get("comment_timeline") or []),
                         "danmaku_peaks_count": len(old_info.get("danmaku_peaks") or []),
@@ -1353,6 +1530,7 @@ def _emit_skip_json(
         "pages": info.get("pages") or [],
         "is_long_video": bool(info.get("sections")),
         "sections_count": len(info.get("sections") or []),
+        "sections": _compact_sections(info.get("sections") or []),
         "chapters_count": len(info.get("chapters") or []),
         "comment_timeline_count": len(info.get("comment_timeline") or []),
         "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
