@@ -28,7 +28,7 @@ description: >-
 - 只需要看画面 → `video_scene_frames.py`
 - 既看画面又看讲解 → `video_digest.py`
 
-> **轻量免转录原则**：默认只获取平台字幕（B 站 CC/AI 字幕，或 `yt-dlp` 拉取站点字幕）；无字幕时，Agent 可以直接通过联系表和画面帧读取屏幕内嵌字幕与图文信息。仅当用户明确要求语音转文字、且本机已安装 `faster-whisper` 时，才追加 `--whisper`。
+> **轻量免转录原则**：默认只获取平台或本地文本字幕（B 站 CC/AI 字幕、`yt-dlp` 人工优先字幕、本地同目录 `.srt`/`.vtt`/`.ass` 外挂与内封软字幕）；无字幕时，Agent 可以直接通过联系表和画面帧读取屏幕内嵌字幕与图文信息。仅当用户明确要求语音转文字、且本机已安装 `faster-whisper` 时，才追加 `--whisper`。
 
 ## 2. Agent 标准工作流
 
@@ -42,11 +42,11 @@ description: >-
    ```
    全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。
 
-2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`media_kind`、`focus_time`。
+2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`sections`、`media_kind`、`focus_time`。
 
 3. **渐进式阅读与画字互校**：
    - **看图顺序**：先看 `contact_sheets` 把握全片节奏，再按需读 `frames/` 中对应秒数原图；若返回 `subtitle_strips` 可顺手通扫硬字幕（误触装饰条忽略即可，下次加 `--no-subtitle-strip`）。
-   - **长视频（`is_long_video: true`）**：先读 `index.md` 头部与 `## 分段导航` 表格，按标注的精确行号分段读字幕配对应联系表（避免一次吞数万字遗忘）；高密或稀疏段用 `--range 35:00-55:00 --json` 零整片重下局部加密。
+   - **长视频（`is_long_video: true`）**：先读 `--json` 中的 `sections` 映射或 `index.md` 头部导航表，**按关注段落只读对应 1～2 张联系表**并按标注 `Lx–Ly` 行号分段读字幕（避免一次吞全部大图和数万字浪费 Token）；高密或稀疏段用 `--range 35:00-55:00 --json` 零整片重下局部加密。
    - **AI 字幕互校红线（`subtitle_source == "AI字幕"`）**：凡遇①同音生造/语意突兀词、②中英混拼/专有名词疑似误识、③关键数字/命令/公式/人名、④置顶热评勘误，**优先核对画面不得脑补**；将通篇 2～5 个可疑词合并为**一次**批量调用（或已知秒数用 `--at 02:40 --pad 1.0 --crop bottom --json`）：
      ```bash
      python scripts/video_scene_frames.py <out_dir_或_src> --find "词1,词2,词3" --crop bottom --json
