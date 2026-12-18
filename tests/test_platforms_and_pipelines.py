@@ -1339,6 +1339,256 @@ class TestV130Features(VideoDigestTestBase):
         self.assertEqual(lan2, "eng")
         self.assertEqual(txt2, "Embedded soft caption")
 
+    def test_53_cache_incremental_upgrade_frames_subs_and_whisper(self):
+        from PIL import Image
+
+        # 53a. Archive created with --no-frames -> rerun without --force upgrades missing frames only
+        os.environ.pop("BILIBILI_COOKIE", None)
+        os.environ["BILIBILI_CRED_PATH"] = str(Path(self.tmp) / "no_cred_53.json")
+        fake_view = {
+            "aid": 530, "cid": 531, "title": "增量补缺测试", "duration": 60, "desc": "",
+            "owner": {"name": "UP"}, "pages": [{"page": 1, "cid": 531, "part": "P1", "duration": 60}],
+        }
+        buf1 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=a53"), \
+             mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("已有平台字幕内容。", "CC字幕", "zh", [(1.0, 4.0, "已有平台字幕内容。")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.bilibili.com/video/BV1up5312345", "--no-frames", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf1), contextlib.redirect_stderr(io.StringIO()):
+            rc1 = vd.main()
+        self.assertEqual(rc1, 0)
+        r1 = json.loads(buf1.getvalue().strip())
+        self.assertEqual(r1["frame_count"], 0)
+
+        arch = Path(r1["out_dir"])
+        def fake_vsf_upgrade(src, outroot, **kw):
+            name = kw["name_override"]
+            fp = Path(outroot) / name / "frames" / "f00010.00s.jpg"
+            fp.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 360), (20, 80, 140)).save(fp)
+            sp = Path(outroot) / name / "sheets" / "sheet_01.jpg"
+            sp.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (640, 360), (10, 10, 10)).save(sp)
+            return {
+                "name": name, "points": [10.0],
+                "frames": [{"t": 10.0, "file": str(fp), "representative": True}],
+                "contact_sheets": [str(sp)],
+                "sheet_layout": {"orientation": "landscape", "cols": 1, "rows": 1, "cell": [960, 540]},
+                "video_kind": "讲解/录屏",
+            }
+
+        buf2 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("bili_common.ensure_anon_cookie", return_value="buvid3=a53"), \
+             mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("", "无字幕", "", [])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
+             mock.patch("video_scene_frames.process", side_effect=fake_vsf_upgrade), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.bilibili.com/video/BV1up5312345", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(io.StringIO()):
+            rc2 = vd.main()
+        self.assertEqual(rc2, 0)
+        r2 = json.loads(buf2.getvalue().strip())
+        self.assertFalse(r2["skipped"])
+        self.assertEqual(r2["cache_upgraded"], ["frames"])
+        self.assertEqual(r2["frame_count"], 1)
+        self.assertEqual(r2["subtitle_source"], "CC字幕")
+        self.assertIn("已有平台字幕内容", (arch / "index.md").read_text(encoding="utf-8"))
+
+        # 53b. Anonymous archive with frames & no subtitles -> logged-in rerun upgrades missing subtitles without re-grabbing frames
+        arch_sub = self.out_dir / "BV1lg5312345_登录补字幕"
+        (arch_sub / "frames").mkdir(parents=True, exist_ok=True)
+        fp_ex = arch_sub / "frames" / "f00005.00s.jpg"
+        Image.new("RGB", (640, 360), (40, 40, 40)).save(fp_ex)
+        (arch_sub / "index.md").write_text("# 登录补字幕\n\n" + ("旧归档正文占位说明。\n" * 60), encoding="utf-8")
+        (arch_sub / "meta.json").write_text(json.dumps({
+            "info": {
+                "kind": "bilibili", "bvid": "BV1lg5312345", "page": 1, "total_pages": 1,
+                "title": "登录补字幕", "duration": 60.0, "url": "https://www.bilibili.com/video/BV1lg5312345",
+                "sub_src": "无字幕", "transcript": "", "segments": [],
+            },
+            "points": [5.0],
+            "frames": [{"t": 5.0, "file": str(fp_ex), "representative": True}],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        fake_view_lg = dict(fake_view, title="登录补字幕")
+        buf3 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("bili_common.load_cred_optional", return_value=({}, "SESSDATA=ok; buvid3=b")), \
+             mock.patch("bili_common.ensure_anon_cookie", side_effect=lambda c: c), \
+             mock.patch("bili_common.get_view_or_raise", return_value=fake_view_lg), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("登录后拿到的AI字幕", "AI字幕", "ai-zh", [(2.0, 6.0, "登录后拿到的AI字幕")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=[]), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]), \
+             mock.patch("video_scene_frames.process", side_effect=AssertionError("must not re-extract existing frames")), \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.bilibili.com/video/BV1lg5312345", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf3), contextlib.redirect_stderr(io.StringIO()):
+            rc3 = vd.main()
+        self.assertEqual(rc3, 0)
+        r3 = json.loads(buf3.getvalue().strip())
+        self.assertFalse(r3["skipped"])
+        self.assertEqual(r3["cache_upgraded"], ["subtitles"])
+        self.assertEqual(r3["subtitle_source"], "AI字幕")
+        self.assertEqual(r3["frame_count"], 1)
+        self.assertIn("登录后拿到的AI字幕", (arch_sub / "index.md").read_text(encoding="utf-8"))
+
+        # 53c. Local archive with frames & no subtitles -> rerun with --whisper runs transcription only
+        loc_mp4 = Path(self.tmp) / "loc_up53.mp4"
+        loc_mp4.write_bytes(b"mp4")
+        arch_loc = self.out_dir / "loc_up53"
+        (arch_loc / "frames").mkdir(parents=True, exist_ok=True)
+        fp_loc = arch_loc / "frames" / "f00003.00s.jpg"
+        Image.new("RGB", (640, 360), (60, 60, 60)).save(fp_loc)
+        (arch_loc / "index.md").write_text("# loc_up53\n\n" + ("旧本地档案占位说明。\n" * 60), encoding="utf-8")
+        (arch_loc / "meta.json").write_text(json.dumps({
+            "info": {
+                "kind": "local", "media_kind": "video", "title": "loc_up53", "duration": 20.0,
+                "url": str(loc_mp4), "sub_src": "无字幕（本地文件）", "transcript": "", "segments": [],
+            },
+            "points": [3.0],
+            "frames": [{"t": 3.0, "file": str(fp_loc), "representative": True}],
+        }, ensure_ascii=False), encoding="utf-8")
+
+        buf4 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg"), \
+             mock.patch("bili_common.whisper_transcribe_file", return_value=("本地Whisper补齐字幕", [(1.0, 5.0, "本地Whisper补齐字幕")], "zh", None)), \
+             mock.patch("video_scene_frames.process", side_effect=AssertionError("must not re-extract existing frames")), \
+             mock.patch.object(sys, "argv", ["video_digest.py", str(loc_mp4), "--whisper", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf4), contextlib.redirect_stderr(io.StringIO()):
+            rc4 = vd.main()
+        self.assertEqual(rc4, 0)
+        r4 = json.loads(buf4.getvalue().strip())
+        self.assertFalse(r4["skipped"])
+        self.assertEqual(r4["cache_upgraded"], ["subtitles"])
+        self.assertEqual(r4["subtitle_source"], "Whisper")
+        self.assertIn("本地Whisper补齐字幕", (arch_loc / "index.md").read_text(encoding="utf-8"))
+
+    def test_54_ytdlp_no_frames_no_ffmpeg_and_cache_before_subs(self):
+        fake_yt_meta = {
+            "id": "ytNF54", "title": "NoFFmpegTalk", "uploader": "Ch54",
+            "duration": 120.0, "description": "", "chapters": [],
+            "subtitles": {"en": [{"ext": "vtt", "url": "https://sub.example/54.vtt"}]},
+            "automatic_captions": {}, "http_headers": {}, "formats": [],
+        }
+
+        # 54a. External URL with --no-frames never requires ffmpeg
+        buf1 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg", side_effect=AssertionError("--no-frames should not require ffmpeg")), \
+             mock.patch("video_scene_frames.ytdlp_meta", return_value=fake_yt_meta), \
+             mock.patch("video_digest.fetch_ytdlp_subtitles", return_value=("External talk transcript", "平台字幕", "en", [(1.0, 4.0, "External talk transcript")])) as m_sub, \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.youtube.com/watch?v=ytNF54", "--no-frames", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf1), contextlib.redirect_stderr(io.StringIO()):
+            rc1 = vd.main()
+        self.assertEqual(rc1, 0)
+        self.assertEqual(m_sub.call_count, 1)
+        r1 = json.loads(buf1.getvalue().strip())
+        self.assertEqual(r1["subtitle_source"], "平台字幕")
+        self.assertIn("hard_sub_detection", r1)
+
+        # 54b. Rerunning same URL checks cache BEFORE calling fetch_ytdlp_subtitles
+        buf2 = io.StringIO()
+        with mock.patch("bili_common.require_ffmpeg", side_effect=AssertionError("--no-frames skip should not require ffmpeg")), \
+             mock.patch("video_scene_frames.ytdlp_meta", return_value=fake_yt_meta), \
+             mock.patch("video_digest.fetch_ytdlp_subtitles", side_effect=AssertionError("should skip before fetching subtitles")) as m_sub2, \
+             mock.patch.object(sys, "argv", ["video_digest.py", "https://www.youtube.com/watch?v=ytNF54", "--no-frames", "-o", str(self.out_dir), "--json"]), \
+             contextlib.redirect_stdout(buf2), contextlib.redirect_stderr(io.StringIO()):
+            rc2 = vd.main()
+        self.assertEqual(rc2, 0)
+        r2 = json.loads(buf2.getvalue().strip())
+        self.assertTrue(r2["skipped"])
+        self.assertEqual(m_sub2.call_count, 0)
+        self.assertIn("hard_sub_detection", r2)
+
+    def test_55_ytdlp_explicit_auth_proxy_and_secret_safety(self):
+        import ytdlp_source as ys
+
+        # 55a. Default runtime options read ZERO browser cookies or proxies automatically
+        for k in ("VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER", "VIDEO_DIGEST_YTDLP_COOKIES", "VIDEO_DIGEST_PROXY"):
+            os.environ.pop(k, None)
+        snap0 = ys.set_runtime_options(None, None, None)
+        try:
+            self.assertEqual(ys.ytdlp_extra_args(), [])
+            self.assertIsNone(ys.ffmpeg_proxy_env())
+
+            # Env options + secret sanitization
+            ck_file = Path(self.tmp) / "yt_cookies.txt"
+            ck_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            os.environ["VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER"] = "chrome"
+            os.environ["VIDEO_DIGEST_YTDLP_COOKIES"] = str(ck_file)
+            os.environ["VIDEO_DIGEST_PROXY"] = "http://alice:supersecret99@127.0.0.1:7890"
+            args_env = ys.ytdlp_extra_args()
+            self.assertIn("--cookies-from-browser", args_env)
+            self.assertIn("chrome", args_env)
+            self.assertIn("--cookies", args_env)
+            self.assertIn("--proxy", args_env)
+            ff_env = ys.ffmpeg_proxy_env()
+            self.assertEqual(ff_env["HTTPS_PROXY"], "http://alice:supersecret99@127.0.0.1:7890")
+            self.assertNotIn("alice", ys.sanitize_proxy_for_display(ff_env["HTTPS_PROXY"]))
+            self.assertNotIn("supersecret99", ys.sanitize_proxy_for_display(ff_env["HTTPS_PROXY"]))
+
+            # Missing cookies file raises readable error
+            os.environ["VIDEO_DIGEST_YTDLP_COOKIES"] = str(Path(self.tmp) / "nonexistent_ck.txt")
+            with self.assertRaises(RuntimeError):
+                ys.ytdlp_extra_args()
+
+            # --doctor --json leaks zero proxy credentials or raw proxy strings
+            os.environ["VIDEO_DIGEST_YTDLP_COOKIES"] = str(ck_file)
+            buf_doc = io.StringIO()
+            with mock.patch("shutil.which", side_effect=lambda b: f"/usr/bin/{b}"), \
+                 mock.patch.object(sys, "argv", ["video_digest.py", "--doctor", "--json"]), \
+                 contextlib.redirect_stdout(buf_doc), contextlib.redirect_stderr(io.StringIO()):
+                rc_doc = vd.main()
+            self.assertEqual(rc_doc, 0)
+            raw_doc = buf_doc.getvalue()
+            self.assertNotIn("supersecret99", raw_doc)
+            self.assertNotIn("alice", raw_doc)
+            doc_obj = json.loads(raw_doc.strip())
+            self.assertTrue(doc_obj["ytdlp_options"]["proxy_configured"])
+            self.assertFalse(doc_obj["ytdlp_options"]["auto_read_browser_cookies"])
+            self.assertEqual(doc_obj["ytdlp_options"]["cookies_from_browser"], "chrome")
+
+            # Bot/login error yields clear actionable diagnostic
+            diag = ys.classify_ytdlp_error("ERROR: Sign in to confirm you're not a bot. Use --cookies-from-browser")
+            self.assertIn("--cookies-from-browser", diag)
+            self.assertIn("--cookies", diag)
+
+            # CLI args override env cleanly and restore on exit
+            seen_cmds = []
+            def fake_run(cmd, timeout=None, env=None):
+                seen_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, "", "ERROR: Sign in to confirm you're not a bot")
+
+            buf_cli = io.StringIO()
+            with mock.patch("video_scene_frames.run", side_effect=fake_run), \
+                 mock.patch.object(sys, "argv", [
+                     "video_digest.py", "https://www.youtube.com/watch?v=botGate55",
+                     "--no-frames", "--cookies-from-browser", "edge",
+                     "--proxy", "http://127.0.0.1:8888", "-o", str(self.out_dir), "--json",
+                 ]), contextlib.redirect_stdout(buf_cli), contextlib.redirect_stderr(io.StringIO()):
+                rc_cli = vd.main()
+            self.assertEqual(rc_cli, 1)
+            self.assertIn("edge", seen_cmds[0])
+            self.assertIn("http://127.0.0.1:8888", seen_cmds[0])
+            err_res = json.loads(buf_cli.getvalue().strip())
+            self.assertFalse(err_res["ok"])
+            self.assertIn("登录", err_res["error"])
+            # Runtime options restored cleanly after main() returns
+            self.assertEqual(ys.get_runtime_options()["cookies_from_browser"], "chrome")
+        finally:
+            ys.restore_runtime_options(snap0)
+            for k in ("VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER", "VIDEO_DIGEST_YTDLP_COOKIES", "VIDEO_DIGEST_PROXY"):
+                os.environ.pop(k, None)
+
 
 if __name__ == "__main__":
     unittest.main()

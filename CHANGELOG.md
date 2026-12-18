@@ -2,6 +2,15 @@
 
 All notable changes to `video-digest` are documented in this file.
 
+## [v1.6.0] - 2026-12-18
+
+### Added & Improved
+- **简介时间轴自动提取**：抽离通用 `extract_text_timeline()`，在 B 站、抖音、YouTube/`yt-dlp` 无官方章节时按「官方章节 > 作者简介 > 评论区课代表」优先级自动从简介提取时间轴，标注 `## 视频章节（提取自简介）` 并接入选帧加权与导读导航。
+- **章节锚点避黑场与去重保护**：新增 `_settle_chapter_anchor()` 在开启稳态对齐时将落在片头黑屏或淡入转场的章节锚点微移至 `<= +2.5s` 首个清晰稳态帧（`?t=` 焦点时间严格保持原秒数）；`dedupe_frames()` 新增 `protected_times`，强制保护 `?t=` 焦点帧与章节锚点不被重复帧过滤或 `max_keep` 裁剪丢弃。
+- **`--find` 精度与拼图增强**：检索归一化忽略标点与空白（如 `CUDA-12.4` / `CUDA 12.4`）；长视频高频命中默认全片首/中/尾均匀代表抽样（可用 `--max-hits` 调整），`--json` 返回 `term_summary`（含 `total_hits`、`all_hit_times`、`truncated`）及每条命中的 `context_before`/`context_after`；搭配 `--crop bottom` 命中 `≥2` 帧自动拼出竖向放大条带图。
+- **缓存最小增量升级与统一 JSON 契约**：重跑命中缓存时按需仅补缺失部分——旧档 `--no-frames` 缺帧时只补帧，上次匿名无字幕而本次登录后拿到字幕或追加 `--whisper` 时只补字幕并刷新索引，已有帧不重抽（`--json` 返回 `cache_upgraded` 并统一 4 类出口字段）。
+- **外链排雷与显式认证/代理**：修复非直链外链 `--no-frames` 误强检查 `ffmpeg` 及命中缓存前提前拉字幕的问题；新增显式 `--cookies-from-browser`、`--cookies`、`--proxy` 及环境变量支持（默认绝不自动读浏览器 Cookie），增强风控/超时诊断并在 `--doctor` 输出只读脱敏配置状态。
+
 ## [v1.5.0] - 2026-12-14
 
 ### Added & Improved

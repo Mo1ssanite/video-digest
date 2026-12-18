@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-digest"
-version = "1.5.0"
+version = "1.6.0"
 description = "Lightweight video-reading Agent Skill & CLI for Bilibili, Douyin, YouTube, direct HTTP media, and local files."
 readme = "README.md"
 license = { text = "MIT" }

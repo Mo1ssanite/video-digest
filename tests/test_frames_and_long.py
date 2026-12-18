@@ -959,6 +959,106 @@ class TestLongVideoOptimization(VideoDigestTestBase):
         self.assertEqual(compact[1]["sheets"], ["sheet_02.jpg"])
         self.assertEqual(vd._compact_sections([]), [])
 
+    def test_51_chapter_anchor_settle_and_dedupe_protection(self):
+        from PIL import Image
+        import numpy as np
+
+        # 51a. Non-pinned chapter anchors shift past intro/transition blur within +2.5s; ?t= stays pinned exact
+        times = np.arange(0.0, 120.0, 0.5, dtype=np.float32)
+        scores = np.full(len(times), 1.0, dtype=np.float32)
+        # Intro black screen fades in at t=1.0s (peak=35) and settles at t=1.5s
+        scores[times == 1.0] = 35.0
+        # Pinned focus at t=30.0s has high score=30.0 -> must NOT be shifted away from 30.0
+        scores[times == 30.0] = 30.0
+        # Chapter 2 boundary at t=60.0s spans transition blur (60.0 & 60.5), settles at t=61.0s
+        scores[times == 60.0] = 32.0
+        scores[times == 60.5] = 28.0
+
+        pts = vsf.pick_points(
+            scores, times, max_frames=20, min_gap=4.0, duration=120.0,
+            sample_fps=2.0, snap_stable=True, must_include=[0.0, 30.0, 60.0], pinned_times=[30.0],
+        )
+        self.assertIn(30.0, pts)
+        self.assertNotIn(0.0, pts)
+        self.assertTrue(any(1.0 <= p <= 2.5 for p in pts))
+        self.assertNotIn(60.0, pts)
+        self.assertIn(61.0, pts)
+
+        # 51b. dedupe_frames with protected_times preserves ?t= & chapter anchors even on identical frames & max_keep
+        p_dir = Path(self.tmp) / "prot_dedupe"
+        p_dir.mkdir(parents=True, exist_ok=True)
+        ident_frames = []
+        for t_val in (0.0, 10.0, 20.0, 30.0, 40.0, 61.0):
+            fp = p_dir / f"f{t_val:06.2f}.png"
+            Image.new("RGB", (64, 64), (50, 70, 90)).save(fp)
+            ident_frames.append((t_val, str(fp)))
+
+        kept, skipped = vsf.dedupe_frames(
+            ident_frames, threshold=1.5, keep_at_least=1, max_keep=3, protected_times=[30.0, 61.0]
+        )
+        kept_ts = [round(t, 1) for t, _ in kept]
+        self.assertEqual(len(kept_ts), 3)
+        self.assertIn(30.0, kept_ts)
+        self.assertIn(61.0, kept_ts)
+
+    def test_52_find_punctuation_spread_context_and_crop_strip(self):
+        from PIL import Image
+        arch = self.out_dir / "BV1f5212345_检索升级"
+        (arch / "frames").mkdir(parents=True, exist_ok=True)
+        segs = []
+        frames_meta = []
+        variants = [
+            "CUDA-12.4 版本配置", "注意 CUDA 12.4 驱动", "推荐「CUDA 12.4」环境",
+            "关于 cuda_12.4 补丁", "测试 CUDA:12.4 算子", "切换 CUDA/12.4 容器",
+            "部署 CUDA-12.4 镜像", "检查 CUDA,12.4 日志", "确认 CUDA·12.4 精度", "汇总 CUDA 12.4 参数",
+        ]
+        t_cur = 10.0
+        for idx, txt in enumerate(variants):
+            segs.append([t_cur - 4.0, t_cur - 1.0, f"前置上下文_{idx}"])
+            segs.append([t_cur, t_cur + 3.0, txt])
+            segs.append([t_cur + 3.5, t_cur + 6.0, f"后置上下文_{idx}"])
+            fp = arch / "frames" / f"f{t_cur + 1.5:08.2f}s.jpg"
+            Image.new("RGB", (640, 360), (20 + idx * 10, 60, 100)).save(fp)
+            frames_meta.append({"t": round(t_cur + 1.5, 2), "file": str(fp), "representative": True})
+            t_cur += 25.0
+
+        (arch / "meta.json").write_text(
+            json.dumps({
+                "source": "https://www.bilibili.com/video/BV1f5212345",
+                "info": {"duration": 300.0, "segments": segs, "url": "https://www.bilibili.com/video/BV1f5212345"},
+                "frames": frames_meta,
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        # Default max_per_term=3 -> spread sampling across 10 punctuation-insensitive hits + bottom strip sheet
+        res3 = vsf.find_and_grab(str(arch), self.out_dir, "CUDA12.4", crop_spec="bottom")
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["reused_count"], 3)
+        self.assertEqual(res3["grabbed_count"], 0)
+        ts_meta = res3["term_summary"]["CUDA12.4"]
+        self.assertEqual(ts_meta["total_hits"], 10)
+        self.assertEqual(ts_meta["selected_hits"], 3)
+        self.assertTrue(ts_meta["truncated"])
+        self.assertEqual(len(ts_meta["all_hit_times"]), 10)
+        self.assertEqual(len(res3["matches"]), 3)
+        self.assertEqual(res3["matches"][0]["context_before"], "前置上下文_0")
+        self.assertEqual(res3["matches"][0]["context_after"], "后置上下文_0")
+        self.assertIn("前置上下文_9", res3["matches"][-1]["context_before"])
+        self.assertEqual(res3["sheet_layout"].get("mode"), "crop_strips")
+        self.assertTrue(Path(res3["contact_sheets"][0]).is_file())
+
+        # CLI --max-hits 5 widens sampling cleanly
+        buf5 = io.StringIO()
+        with mock.patch.object(sys, "argv", [
+            "video_scene_frames.py", str(arch), "--find", "CUDA12.4", "--max-hits", "5", "--json",
+        ]), contextlib.redirect_stdout(buf5), contextlib.redirect_stderr(io.StringIO()):
+            rc = vsf.main()
+        self.assertEqual(rc, 0)
+        res5 = json.loads(buf5.getvalue().strip())
+        self.assertEqual(res5["term_summary"]["CUDA12.4"]["selected_hits"], 5)
+        self.assertEqual(len(res5["matches"]), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

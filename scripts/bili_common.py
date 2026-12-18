@@ -1864,19 +1864,19 @@ def _has_min_title_chars(s: str) -> bool:
     return len(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", s)) >= 2
 
 
-def extract_comment_timeline(comments, duration: float = 0.0) -> list:
-    """Conservatively extract a viewer-made chapter timeline from pinned/top comments.
+def extract_text_timeline(raw_text: str, duration: float = 0.0, source: str = "description") -> list:
+    """Conservatively extract a chapter timeline from arbitrary text (description or comment).
 
     Supports both '02:15 Title' and 'Title 02:15' layouts while keeping strict anti-false-positive gates.
     """
-    if not comments:
+    text = str(raw_text or "").strip()
+    if not text:
         return []
     dur = float(duration or 0.0)
-    candidates = []
 
-    def _collect_entries_from_text(text: str, mode: str = "auto"):
-        matches = list(_TS_TOKEN_RE.finditer(text))
-        if len(matches) < 3:
+    def _collect_entries_from_text(chunk: str, mode: str = "auto", min_matches: int = 3):
+        matches = list(_TS_TOKEN_RE.finditer(chunk))
+        if len(matches) < min_matches:
             return []
         entries = []
         for idx, m in enumerate(matches):
@@ -1885,9 +1885,9 @@ def extract_comment_timeline(comments, duration: float = 0.0) -> list:
                 continue
             end_sec = _ts_str_to_sec(m.group(2)) if m.group(2) else None
             prev_end = matches[idx - 1].end() if idx > 0 else 0
-            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-            after_raw = text[m.end():next_start].splitlines()[0] if m.end() < next_start else ""
-            before_raw = text[prev_end:m.start()].splitlines()[-1] if prev_end < m.start() else ""
+            next_start = matches[idx + 1].start() if idx + 1 < len(matches) else len(chunk)
+            after_raw = chunk[m.end():next_start].splitlines()[0] if m.end() < next_start else ""
+            before_raw = chunk[prev_end:m.start()].splitlines()[-1] if prev_end < m.start() else ""
             after_t = _clean_timeline_title(after_raw)
             before_t = _clean_timeline_title(before_raw)
             if mode == "after":
@@ -1907,71 +1907,94 @@ def extract_comment_timeline(comments, duration: float = 0.0) -> list:
             })
         return entries
 
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    entries = []
+    if len(lines) >= 3:
+        for ln in lines:
+            lm = list(_TS_TOKEN_RE.finditer(ln))
+            if not lm:
+                continue
+            if len(lm) == 1:
+                m = lm[0]
+                sec = _ts_str_to_sec(m.group(1))
+                if sec is None or (dur > 0.0 and sec >= dur):
+                    continue
+                end_sec = _ts_str_to_sec(m.group(2)) if m.group(2) else None
+                after_t = _clean_timeline_title(ln[m.end():])
+                before_t = _clean_timeline_title(ln[:m.start()])
+                title = after_t if _has_min_title_chars(after_t) else before_t
+                if not _has_min_title_chars(title):
+                    continue
+                if entries and abs(sec - entries[-1]["from"]) < 3.0:
+                    continue
+                entries.append({
+                    "from": round(sec, 2),
+                    "to": round(end_sec, 2) if (end_sec is not None and end_sec > sec) else 0.0,
+                    "title": title,
+                })
+            else:
+                sub = _collect_entries_from_text(ln, mode="after", min_matches=1)
+                if len(sub) < len(lm):
+                    sub_b = _collect_entries_from_text(ln, mode="before", min_matches=1)
+                    if len(sub_b) > len(sub):
+                        sub = sub_b
+                for e in sub:
+                    if entries and abs(e["from"] - entries[-1]["from"]) < 3.0:
+                        continue
+                    entries.append(e)
+    if len(entries) < 3:
+        entries = _collect_entries_from_text(text, mode="after")
+        if len(entries) < 3:
+            entries_b = _collect_entries_from_text(text, mode="before")
+            if len(entries_b) >= 3:
+                entries = entries_b
+        if len(entries) < 3:
+            entries_a = _collect_entries_from_text(text, mode="auto")
+            if len(entries_a) >= 3:
+                entries = entries_a
+
+    if len(entries) < 3:
+        return []
+    times_seq = [e["from"] for e in entries]
+    if _lis_len(times_seq) < max(3, int(math.ceil(len(times_seq) * 0.8))):
+        return []
+
+    entries.sort(key=lambda x: x["from"])
+    for i in range(len(entries)):
+        if entries[i]["to"] <= entries[i]["from"]:
+            if i + 1 < len(entries):
+                entries[i]["to"] = entries[i + 1]["from"]
+            elif dur > entries[i]["from"]:
+                entries[i]["to"] = round(dur, 2)
+    return [
+        {
+            "from": e["from"],
+            "to": e["to"],
+            "title": e["title"],
+            "source": str(source or "description"),
+        }
+        for e in entries
+    ]
+
+
+def extract_comment_timeline(comments, duration: float = 0.0) -> list:
+    """Conservatively extract a viewer-made chapter timeline from pinned/top comments.
+
+    Supports both '02:15 Title' and 'Title 02:15' layouts while keeping strict anti-false-positive gates.
+    """
+    if not comments:
+        return []
+    candidates = []
+
     for cm in comments:
         if not isinstance(cm, dict):
             continue
         raw_text = str(cm.get("_raw_text") or cm.get("text") or "").strip()
         if not raw_text:
             continue
-        lines = [ln for ln in raw_text.splitlines() if ln.strip()]
-        entries = []
-        if len(lines) >= 3:
-            for ln in lines:
-                lm = list(_TS_TOKEN_RE.finditer(ln))
-                if not lm:
-                    continue
-                if len(lm) == 1:
-                    m = lm[0]
-                    sec = _ts_str_to_sec(m.group(1))
-                    if sec is None or (dur > 0.0 and sec >= dur):
-                        continue
-                    end_sec = _ts_str_to_sec(m.group(2)) if m.group(2) else None
-                    after_t = _clean_timeline_title(ln[m.end():])
-                    before_t = _clean_timeline_title(ln[:m.start()])
-                    title = after_t if _has_min_title_chars(after_t) else before_t
-                    if not _has_min_title_chars(title):
-                        continue
-                    if entries and abs(sec - entries[-1]["from"]) < 3.0:
-                        continue
-                    entries.append({
-                        "from": round(sec, 2),
-                        "to": round(end_sec, 2) if (end_sec is not None and end_sec > sec) else 0.0,
-                        "title": title,
-                    })
-                else:
-                    sub = _collect_entries_from_text(ln, mode="after")
-                    if len(sub) < len(lm):
-                        sub_b = _collect_entries_from_text(ln, mode="before")
-                        if len(sub_b) > len(sub):
-                            sub = sub_b
-                    for e in sub:
-                        if entries and abs(e["from"] - entries[-1]["from"]) < 3.0:
-                            continue
-                        entries.append(e)
-        if len(entries) < 3:
-            entries = _collect_entries_from_text(raw_text, mode="after")
-            if len(entries) < 3:
-                entries_b = _collect_entries_from_text(raw_text, mode="before")
-                if len(entries_b) >= 3:
-                    entries = entries_b
-            if len(entries) < 3:
-                entries_a = _collect_entries_from_text(raw_text, mode="auto")
-                if len(entries_a) >= 3:
-                    entries = entries_a
-
-        if len(entries) < 3:
+        entries = extract_text_timeline(raw_text, duration=duration, source="comment")
+        if not entries:
             continue
-        times_seq = [e["from"] for e in entries]
-        if _lis_len(times_seq) < max(3, int(math.ceil(len(times_seq) * 0.8))):
-            continue
-
-        entries.sort(key=lambda x: x["from"])
-        for i in range(len(entries)):
-            if entries[i]["to"] <= entries[i]["from"]:
-                if i + 1 < len(entries):
-                    entries[i]["to"] = entries[i + 1]["from"]
-                elif dur > entries[i]["from"]:
-                    entries[i]["to"] = round(dur, 2)
         candidates.append((
             1 if cm.get("pinned") else 0,
             len(entries),

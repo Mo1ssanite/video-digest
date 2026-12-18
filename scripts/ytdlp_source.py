@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 """External URL adapter: optional yt-dlp metadata/streams/playlists and direct HTTP media probing."""
 import hashlib
+import inspect
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -15,8 +17,151 @@ import douyin_common as dc
 DIRECT_VIDEO_EXTS = {".mp4", ".m4v", ".webm", ".mkv", ".mov"}
 DIRECT_AUDIO_EXTS = {".mp3", ".m4a", ".wav", ".flac", ".ogg", ".aac", ".opus"}
 
+_RUNTIME_OPTS = {
+    "cookies_from_browser": None,
+    "cookies": None,
+    "proxy": None,
+}
+_LAST_YTDLP_ERROR = ""
 
-def _default_run(cmd, timeout=None):
+
+def set_runtime_options(cookies_from_browser=None, cookies=None, proxy=None) -> dict:
+    """Set explicit CLI yt-dlp/proxy runtime overrides and return previous snapshot."""
+    prev = dict(_RUNTIME_OPTS)
+    _RUNTIME_OPTS["cookies_from_browser"] = cookies_from_browser
+    _RUNTIME_OPTS["cookies"] = cookies
+    _RUNTIME_OPTS["proxy"] = proxy
+    return prev
+
+
+def restore_runtime_options(snapshot: dict) -> None:
+    """Restore previous runtime options snapshot."""
+    if not isinstance(snapshot, dict):
+        return
+    for k in ("cookies_from_browser", "cookies", "proxy"):
+        _RUNTIME_OPTS[k] = snapshot.get(k)
+
+
+def get_runtime_options() -> dict:
+    """Resolve explicit auth/proxy options (CLI overrides env; never reads browser cookies automatically)."""
+    cfb = _RUNTIME_OPTS.get("cookies_from_browser")
+    if cfb is None:
+        cfb = os.environ.get("VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER", "")
+    ck = _RUNTIME_OPTS.get("cookies")
+    if ck is None:
+        ck = os.environ.get("VIDEO_DIGEST_YTDLP_COOKIES", "")
+    px = _RUNTIME_OPTS.get("proxy")
+    if px is None:
+        px = os.environ.get("VIDEO_DIGEST_PROXY", "")
+    return {
+        "cookies_from_browser": str(cfb or "").strip(),
+        "cookies": str(ck or "").strip(),
+        "proxy": str(px or "").strip(),
+    }
+
+
+def sanitize_proxy_for_display(proxy_url: str) -> str:
+    """Strip embedded credentials from proxy URL before any display."""
+    raw = str(proxy_url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+        if parsed.username or parsed.password:
+            host_port = parsed.hostname or ""
+            if parsed.port:
+                host_port = f"{host_port}:{parsed.port}"
+            return urllib.parse.urlunparse((parsed.scheme, host_port, parsed.path, "", "", ""))
+        return raw
+    except Exception:
+        return "(proxy configured)"
+
+
+def _scrub_url_secrets(text: str) -> str:
+    return re.sub(r"://[^/\s:@]+:[^/\s@]+@", "://***:***@", str(text or ""))
+
+
+def ytdlp_extra_args() -> list:
+    """Return explicit yt-dlp CLI flags (--cookies-from-browser / --cookies / --proxy); [] by default."""
+    opts = get_runtime_options()
+    args = []
+    if opts["cookies_from_browser"]:
+        args += ["--cookies-from-browser", opts["cookies_from_browser"]]
+    if opts["cookies"]:
+        ck_path = Path(opts["cookies"]).expanduser()
+        if not ck_path.is_file():
+            raise RuntimeError("指定的 cookies 文件不存在，请检查路径")
+        args += ["--cookies", str(ck_path)]
+    if opts["proxy"]:
+        args += ["--proxy", opts["proxy"]]
+    return args
+
+
+def ffmpeg_proxy_env():
+    """Return subprocess env with HTTP(S)_PROXY set when explicit proxy is configured, else None."""
+    px = get_runtime_options().get("proxy", "")
+    if not px:
+        return None
+    env = dict(os.environ)
+    for k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+        env[k] = px
+    return env
+
+
+def urlopen_with_proxy(req, timeout: int = 15):
+    """Open urllib request using explicit proxy if configured, else default urllib.request.urlopen."""
+    px = get_runtime_options().get("proxy", "")
+    if px:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": px, "https": px}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
+def classify_ytdlp_error(stderr_text: str) -> str:
+    """Convert raw yt-dlp stderr into an actionable, secret-free diagnostic message."""
+    raw = _scrub_url_secrets(str(stderr_text or "")).strip()
+    low = raw.lower()
+    if any(k in low for k in (
+        "sign in to confirm", "not a bot", "confirm you're not a bot",
+        "confirm you’re not a bot", "use --cookies", "login required",
+        "age-restricted", "members-only", "private video",
+    )):
+        return (
+            "触发站点登录或人机校验；如需访问请显式传入 --cookies-from-browser <chrome|edge|firefox> "
+            "或 --cookies <cookies.txt>（也可设置 VIDEO_DIGEST_YTDLP_COOKIES），本工具不会自动读取浏览器 Cookie 或绕过验证码"
+        )
+    if any(k in low for k in (
+        "proxy", "timed out", "timeout", "connection refused",
+        "unable to download webpage", "network is unreachable", "failed to resolve",
+    )):
+        return (
+            "网络连接或代理超时；如站点受限可显式配置 --proxy <url>（或环境变量 VIDEO_DIGEST_PROXY）重试"
+        )
+    if "unsupported url" in low:
+        return "yt-dlp 暂不支持该链接格式，请检查链接是否公开且完整"
+    if raw:
+        return raw.splitlines()[-1][:220]
+    return ""
+
+
+def get_last_ytdlp_error() -> str:
+    return _LAST_YTDLP_ERROR
+
+
+def _call_run(run_fn, cmd, timeout=None, env=None):
+    if env is not None:
+        try:
+            sig = inspect.signature(run_fn)
+            if "env" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                return run_fn(cmd, timeout=timeout, env=env)
+        except (TypeError, ValueError):
+            pass
+    return run_fn(cmd, timeout=timeout)
+
+
+def _default_run(cmd, timeout=None, env=None):
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -24,6 +169,7 @@ def _default_run(cmd, timeout=None):
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env=env,
     )
 
 
@@ -56,17 +202,22 @@ def _normalize_ytdlp_chapters(raw_chapters) -> list:
 
 def ytdlp_meta(url, timeout=45, run_fn=None) -> dict:
     """Fetch metadata (including chapters & format streams) for a non-Bilibili URL via yt-dlp."""
+    global _LAST_YTDLP_ERROR
     rfn = run_fn or _default_run
+    extra = ytdlp_extra_args()
     try:
         r = rfn([
             "yt-dlp", "--dump-single-json", "--no-playlist",
-            "--no-warnings", "--skip-download", str(url),
+            "--no-warnings", "--skip-download", *extra, str(url),
         ], timeout=timeout)
         if r.returncode != 0 or not (r.stdout or "").strip():
+            _LAST_YTDLP_ERROR = classify_ytdlp_error(getattr(r, "stderr", ""))
             return {}
         d = json.loads(r.stdout)
         if not isinstance(d, dict):
+            _LAST_YTDLP_ERROR = "yt-dlp 返回元数据格式无效"
             return {}
+        _LAST_YTDLP_ERROR = ""
         return {
             "id": str(d.get("id") or "").strip(),
             "title": str(d.get("title") or "").strip(),
@@ -82,7 +233,13 @@ def ytdlp_meta(url, timeout=45, run_fn=None) -> dict:
             "subtitles": d.get("subtitles") if isinstance(d.get("subtitles"), dict) else {},
             "automatic_captions": d.get("automatic_captions") if isinstance(d.get("automatic_captions"), dict) else {},
         }
-    except Exception:
+    except FileNotFoundError:
+        _LAST_YTDLP_ERROR = "未安装 yt-dlp（解析非 B 站链接需要安装 yt-dlp）"
+        return {}
+    except RuntimeError:
+        raise
+    except Exception as e:
+        _LAST_YTDLP_ERROR = classify_ytdlp_error(str(e))
         return {}
 
 
@@ -327,6 +484,7 @@ def ytdlp_download_probe(stream_url, dst, headers="", retries=2, timeout=180, ru
         raise RuntimeError("外链探路流地址为空")
     rfn = run_fn or _default_run
     ufn = unlink_fn or _default_unlink
+    ff_env = ffmpeg_proxy_env()
     dst = Path(dst)
     last = ""
     for attempt in range(max(1, retries)):
@@ -336,10 +494,10 @@ def ytdlp_download_probe(stream_url, dst, headers="", retries=2, timeout=180, ru
             cmd += ["-headers", headers]
         cmd += ["-i", url, "-c", "copy", str(dst)]
         try:
-            r = rfn(cmd, timeout=timeout)
+            r = _call_run(rfn, cmd, timeout=timeout, env=ff_env)
             if dst.exists() and dst.stat().st_size >= 10240:
                 return dst
-            last = (r.stderr or "").strip()[:300] or f"exit={r.returncode}"
+            last = _scrub_url_secrets((r.stderr or "").strip())[:300] or f"exit={r.returncode}"
         except subprocess.TimeoutExpired:
             last = f"timeout ({timeout}s)"
         ufn(dst)
@@ -361,6 +519,7 @@ def url_folder_name(url, meta=None) -> str:
 
 def fetch_url(url, workdir, quality="low", timeout=600, run_fn=None):
     rfn = run_fn or _default_run
+    extra = ytdlp_extra_args()
     workdir.mkdir(parents=True, exist_ok=True)
     tmpl = str(workdir / ("probe.%(ext)s" if quality == "low" else "full.%(ext)s"))
     fmt = (
@@ -370,7 +529,7 @@ def fetch_url(url, workdir, quality="low", timeout=600, run_fn=None):
     )
     cmd = [
         "yt-dlp", "-f", fmt, "-o", tmpl, "--no-playlist", "--no-warnings",
-        "--no-part", "--force-overwrites",
+        "--no-part", "--force-overwrites", *extra,
     ]
     if quality == "high":
         cmd += ["--merge-output-format", "mp4"]
@@ -380,7 +539,8 @@ def fetch_url(url, workdir, quality="low", timeout=600, run_fn=None):
     except FileNotFoundError:
         raise RuntimeError("未安装 yt-dlp（解析非 B 站链接需要安装 yt-dlp）")
     if r.returncode != 0:
-        raise RuntimeError(f"下载失败({quality}): {r.stderr.strip()[:500]}")
+        diag = classify_ytdlp_error(getattr(r, "stderr", ""))
+        raise RuntimeError(f"下载失败({quality}): {diag or _scrub_url_secrets(r.stderr.strip())[:400]}")
     files = sorted(
         workdir.glob("probe.*" if quality == "low" else "full.*"),
         key=lambda p: p.stat().st_size,
@@ -415,7 +575,7 @@ def probe_direct_http_media(url: str, timeout: int = 12):
     hdrs = {"User-Agent": bc.UA, "Range": "bytes=0-65535"}
     req = urllib.request.Request(u, headers=hdrs)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urlopen_with_proxy(req, timeout=timeout) as resp:
             status = getattr(resp, "status", 200)
             if status not in (200, 206):
                 return None
@@ -512,12 +672,14 @@ def is_playlist_url(url: str, strict_only_playlist: bool = False) -> bool:
 def ytdlp_playlist_items(url: str, timeout: int = 45, max_items: int = 200, run_fn=None) -> dict:
     """Fetch flat playlist entries via yt-dlp without downloading any video."""
     rfn = run_fn or _default_run
+    extra = ytdlp_extra_args()
     cmd = [
         "yt-dlp",
         "--flat-playlist",
         "--dump-single-json",
         "--no-warnings",
         "--playlist-end", str(max(1, int(max_items))),
+        *extra,
         str(url),
     ]
     try:
@@ -525,7 +687,8 @@ def ytdlp_playlist_items(url: str, timeout: int = 45, max_items: int = 200, run_
     except FileNotFoundError:
         raise RuntimeError("未安装 yt-dlp（解析外部播单链接需要安装 yt-dlp）")
     if r.returncode != 0 or not (r.stdout or "").strip():
-        raise RuntimeError(f"获取播单目录失败: {(r.stderr or '').strip()[:300]}")
+        diag = classify_ytdlp_error(getattr(r, "stderr", ""))
+        raise RuntimeError(f"获取播单目录失败: {diag or _scrub_url_secrets(r.stderr or '').strip()[:300]}")
     d = json.loads(r.stdout)
     if not isinstance(d, dict):
         raise RuntimeError("播单返回数据格式无效")

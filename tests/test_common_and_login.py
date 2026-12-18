@@ -1188,6 +1188,59 @@ class TestV102Enhancements(VideoDigestTestBase):
         self.assertEqual(len(info["chapters"]), 1)
         self.assertEqual(info["chapters"][0]["title"], "合并章节")
 
+    def test_50_description_timeline_extraction_and_priority(self):
+        # 50a. Extract description timeline across Chinese/English formats & reject unordered noise
+        desc_ok = (
+            "本视频详细拆解系统架构：\n"
+            "00:00 开场与目标\n"
+            "01:45 核心管线设计\n"
+            "05:30 性能对比测试\n"
+        )
+        desc_chs = bc.extract_text_timeline(desc_ok, duration=600.0, source="description")
+        self.assertEqual(len(desc_chs), 3)
+        self.assertEqual(desc_chs[0]["source"], "description")
+        self.assertEqual(desc_chs[1]["from"], 105.0)
+        self.assertEqual(desc_chs[1]["to"], 330.0)
+        self.assertEqual(desc_chs[2]["title"], "性能对比测试")
+
+        noise_desc = "记录一下 08:20 起床，昨天 01:10 睡着，上次 03:00 调试"
+        self.assertEqual(bc.extract_text_timeline(noise_desc, duration=600.0), [])
+
+        # 50b. Priority check: official chapters > description timeline > comment timeline
+        fake_view = {
+            "aid": 50, "cid": 505, "title": "章节优先级测试", "duration": 600,
+            "desc": desc_ok,
+            "owner": {"name": "UP主", "mid": 50},
+            "pages": [{"page": 1, "cid": 505, "part": "P1", "duration": 600}],
+        }
+        top_cm = [{"author": "热心课代表", "likes": 120, "pinned": True, "text": "课代表", "_raw_text": "00:10 评论节点一\n02:00 评论节点二\n04:00 评论节点三"}]
+        with mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("正文内容", "CC字幕", "zh", [(0.0, 2.0, "正文内容")])), \
+             mock.patch("bili_common.get_chapters", return_value=[]), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=top_cm), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]):
+            info_desc, _ = vd.gather_bili("https://www.bilibili.com/video/BV1dt1234567", cookie="")
+        self.assertEqual(len(info_desc["chapters"]), 3)
+        self.assertEqual(info_desc["chapters"][0]["source"], "description")
+        self.assertEqual(len(info_desc["comment_timeline"]), 3)
+        md_desc = vd.render_md(info_desc, [], [])
+        self.assertIn("## 视频章节（提取自简介）", md_desc)
+        self.assertIn("核心管线设计", md_desc)
+
+        official_ch = [{"from": 0.0, "to": 300.0, "title": "官方章节一"}]
+        with mock.patch("bili_common.get_view_or_raise", return_value=fake_view), \
+             mock.patch("bili_common.get_subtitles_full", return_value=("正文内容", "CC字幕", "zh", [(0.0, 2.0, "正文内容")])), \
+             mock.patch("bili_common.get_chapters", return_value=official_ch), \
+             mock.patch("bili_common.get_official_summary", return_value=None), \
+             mock.patch("bili_common.get_top_comments", return_value=top_cm), \
+             mock.patch("bili_common.fetch_danmaku", return_value=[]):
+            info_off, _ = vd.gather_bili("https://www.bilibili.com/video/BV1dt1234567", cookie="")
+        self.assertEqual(info_off["chapters"][0]["title"], "官方章节一")
+        md_off = vd.render_md(info_off, [], [])
+        self.assertIn("## 视频章节\n", md_off)
+        self.assertNotIn("提取自简介", md_off)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,7 +65,7 @@ def _cookie():
 
 # ---------- Subprocess Helpers ----------
 
-def run(cmd, timeout=None):
+def run(cmd, timeout=None, env=None):
     return subprocess.run(
         cmd,
         capture_output=True,
@@ -73,6 +73,7 @@ def run(cmd, timeout=None):
         encoding="utf-8",
         errors="replace",
         timeout=timeout,
+        env=env,
     )
 
 
@@ -466,7 +467,9 @@ def scan_scores(
         "-vf", f"fps={fps},scale={width}:{height},format=gray",
         "-f", "rawvideo", "-",
     ]
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    use_proxy = bool(is_url(str(path)) and not is_bili(str(path)) and not dc.is_douyin(str(path)))
+    ff_env = ys.ffmpeg_proxy_env() if use_proxy else None
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=ff_env)
     frame_bytes = width * height
     th, tw = height // tiles, width // tiles
     prev = None
@@ -544,6 +547,40 @@ def snap_to_stable(idx, scores, times, fps=3.0, max_lookahead=1.2, median_score=
     return float(times[idx])
 
 
+def _settle_chapter_anchor(mv, scores, times, fps=3.0, max_shift=2.5, median_score=None, duration=None) -> float:
+    """Shift a non-pinned chapter anchor off intro black screens or fade transitions (within +2.5s)."""
+    if len(scores) == 0 or len(times) == 0:
+        return round(float(mv), 3)
+    med = float(np.median(scores)) if median_score is None else float(median_score)
+    trans_thr = max(med * 1.5, 4.0)
+    end_lim = (float(duration) - 0.15) if (duration and float(duration) > 0.2) else float(times[-1])
+    hi = min(float(mv) + float(max_shift), end_lim)
+    if hi <= float(mv):
+        return round(float(mv), 3)
+
+    if float(mv) <= 0.5:
+        intro_hi = min(hi, float(mv) + 1.6)
+        idxs = np.where((times > float(mv)) & (times <= intro_hi))[0]
+        if len(idxs):
+            high_rel = [int(k) for k in idxs if float(scores[int(k)]) >= trans_thr]
+            if high_rel:
+                first_jump = high_rel[0]
+                cand = snap_to_stable(first_jump, scores, times, fps=fps, max_lookahead=max_shift, median_score=med)
+                return round(min(max(float(mv), cand), hi), 3)
+        return round(float(mv), 3)
+
+    win_lo = max(0.0, float(mv) - 0.35)
+    win_hi = min(hi, float(mv) + 0.8)
+    idxs = np.where((times >= win_lo) & (times <= win_hi))[0]
+    if len(idxs):
+        idx_peak = int(idxs[int(np.argmax(scores[idxs]))])
+        if float(scores[idx_peak]) >= trans_thr:
+            cand = snap_to_stable(idx_peak, scores, times, fps=fps, max_lookahead=max_shift, median_score=med)
+            if cand >= float(mv):
+                return round(min(cand, hi), 3)
+    return round(float(mv), 3)
+
+
 def pick_points(
     scores,
     times,
@@ -557,6 +594,7 @@ def pick_points(
     must_include=None,
     cue_times=None,
     local_window_sec=None,
+    pinned_times=None,
 ):
     """Allocate frame budget: coverage guard (+ anchors), visual cue boost, and local-normalized peaks."""
     if len(scores) == 0:
@@ -592,11 +630,24 @@ def pick_points(
         cursor = nxt
     guard = sorted(set(guard))[:n_cover]
 
+    pinned_set = set()
+    for pt in (pinned_times or []):
+        try:
+            pinned_set.add(round(float(pt), 3))
+        except (TypeError, ValueError):
+            pass
+
     must_pts = []
     for mt in (must_include or []):
         try:
             mv = round(float(mt), 3)
             if 0.0 <= mv <= end:
+                is_pinned = any(abs(mv - p) <= 0.2 for p in pinned_set)
+                if (not is_pinned) and snap_stable:
+                    mv = _settle_chapter_anchor(
+                        mv, work_scores, times, fps=sample_fps, max_shift=2.5, median_score=med, duration=end
+                    )
+                    mv = min(max(0.0, round(mv, 3)), end)
                 must_pts.append(mv)
         except (TypeError, ValueError):
             pass
@@ -726,6 +777,10 @@ def grab_frames(
         if u and u not in cand_urls:
             cand_urls.append(u)
 
+    hdr_low = str(headers or "").lower()
+    is_cn_platform = ("bilibili.com" in hdr_low) or ("douyin.com" in hdr_low)
+    ff_env = ys.ffmpeg_proxy_env() if (cand_urls and not is_cn_platform) else None
+
     got = []
     last_err = ""
     for i, t in enumerate(points):
@@ -750,7 +805,7 @@ def grab_frames(
                     "-strict", "unofficial", str(dst),
                 ]
             try:
-                r = run(cmd, timeout=timeout)
+                r = ys._call_run(run, cmd, timeout=timeout, env=ff_env) if ff_env is not None else run(cmd, timeout=timeout)
                 if dst.exists() and dst.stat().st_size > 0:
                     ok = True
                     break
@@ -782,11 +837,22 @@ parse_crop_spec = sr.parse_crop_spec
 crop_frame_file = sr.crop_frame_file
 
 
-def dedupe_frames(frames, threshold=1.5, keep_at_least=4, max_keep=None, window=6, local_block_threshold=12.0):
+def dedupe_frames(
+    frames,
+    threshold=1.5,
+    keep_at_least=4,
+    max_keep=None,
+    window=6,
+    local_block_threshold=12.0,
+    protected_times=None,
+    protected_tol=1.0,
+):
     return sr.dedupe_frames(
         frames, threshold=threshold, keep_at_least=keep_at_least,
         max_keep=max_keep, window=window, log_fn=log,
         local_block_threshold=local_block_threshold,
+        protected_times=protected_times,
+        protected_tol=protected_tol,
     )
 
 
@@ -837,6 +903,7 @@ def process(
     max_strip_sheets=3,
     extra_cue_times=None,
     focus_time=None,
+    pinned_times=None,
 ):
     tmpdir = None
     outroot = Path(outroot)
@@ -964,8 +1031,15 @@ def process(
             else None
         )
         eff_must = list(must_include or [])
+        eff_pinned = []
+        for pt in (pinned_times or []):
+            try:
+                eff_pinned.append(round(float(pt), 3))
+            except (TypeError, ValueError):
+                pass
         if valid_focus is not None:
             eff_must.append(valid_focus)
+            eff_pinned.append(valid_focus)
 
         cue_note = f"，视觉指向/高能加权 {len(cue_times)} 处" if cue_times else ""
         log(f"      类型：{kind}（整幅变化占比 {avg_area:.0%}）"
@@ -976,7 +1050,7 @@ def process(
             min_gap=eff_gap, duration=meta["duration"],
             cover_ratio=cover_ratio, sample_fps=eff_fps,
             snap_stable=snap_stable, must_include=eff_must,
-            cue_times=cue_times,
+            cue_times=cue_times, pinned_times=eff_pinned or None,
         )
         points = [round(float(t), 3) for t in points]
         log("      选出 %d 个时刻: %s%s" % (
@@ -1009,7 +1083,24 @@ def process(
         )
         log(f"      用时 {time.time() - t0:.1f}s")
 
-        frames, skipped = dedupe_frames(frames, threshold=dedupe_thr, max_keep=eff_max)
+        protected_pts = list(eff_pinned)
+        for mt in eff_must:
+            try:
+                mv = float(mt)
+            except (TypeError, ValueError):
+                continue
+            cands = [p for p in points if mv - 0.25 <= p <= mv + 2.6]
+            if cands:
+                protected_pts.append(min(cands, key=lambda p: abs(p - mv)))
+            else:
+                protected_pts.append(mv)
+
+        frames, skipped = dedupe_frames(
+            frames,
+            threshold=dedupe_thr,
+            max_keep=eff_max,
+            protected_times=protected_pts or None,
+        )
         sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets")
         if sheets:
             orient = "竖屏" if sheet_meta.get("orientation") == "portrait" else "横屏"
@@ -1141,6 +1232,81 @@ def expand_with_pad(points, pad_sec: float = 0.0, duration: float = 0.0):
     return sorted(set(expanded))
 
 
+def _build_spot_sheets(
+    frame_pairs,
+    crop_pairs,
+    outdir: Path,
+    prefix: str,
+    make_sheet: str = "auto",
+    crop_parsed=None,
+    min_auto_frames: int = 4,
+    min_auto_crop_strips: int = 4,
+):
+    """Build grid contact sheets or slim vertical crop strips for --at / --find results."""
+    sheet_mode = str(make_sheet or "auto").strip().lower()
+    if sheet_mode == "off" or not frame_pairs:
+        return [], {}
+
+    use_crop_pairs = bool(crop_parsed and crop_pairs)
+    is_slim_crop = False
+    if use_crop_pairs:
+        from PIL import Image
+        first_w = first_h = 0
+        try:
+            with Image.open(crop_pairs[0][1]) as _im0:
+                first_w, first_h = _im0.size
+        except Exception:
+            first_w = first_h = 0
+        is_slim_crop = bool(first_h > 0 and (first_w / float(first_h)) > 2.5)
+
+    if sheet_mode == "on":
+        should_sheet = len(frame_pairs) >= 1
+    else:
+        if is_slim_crop:
+            should_sheet = len(crop_pairs) >= max(1, int(min_auto_crop_strips))
+        else:
+            should_sheet = len(frame_pairs) >= max(1, int(min_auto_frames))
+
+    if not should_sheet:
+        return [], {}
+
+    if use_crop_pairs and is_slim_crop:
+        from PIL import Image
+        strip_items = []
+        try:
+            for t_c, cp_path in crop_pairs:
+                with Image.open(cp_path) as _cim:
+                    strip_items.append((t_c, _cim.copy()))
+            sheets, sheet_meta = render_subtitle_strip_sheets(
+                strip_items,
+                outdir,
+                rows_per_sheet=16,
+                max_sheets=3,
+                strip_width=960,
+                prefix=f"{prefix}_crop",
+            )
+            if sheet_meta:
+                sheet_meta["mode"] = "crop_strips"
+            return sheets, sheet_meta
+        finally:
+            for _, _sim in strip_items:
+                try:
+                    _sim.close()
+                except Exception:
+                    pass
+
+    if use_crop_pairs:
+        sheets, sheet_meta = build_contact_sheets(crop_pairs, outdir, prefix=f"{prefix}_crop")
+        if sheet_meta:
+            sheet_meta["mode"] = "crop_grid"
+        return sheets, sheet_meta
+
+    sheets, sheet_meta = build_contact_sheets(frame_pairs, outdir, prefix=prefix)
+    if sheet_meta:
+        sheet_meta["mode"] = "grid"
+    return sheets, sheet_meta
+
+
 def grab_at(
     src,
     outroot,
@@ -1209,49 +1375,19 @@ def grab_at(
 
         sheets = []
         sheet_meta = {}
-        sheet_mode = str(make_sheet or "auto").strip().lower()
-        should_sheet = (sheet_mode == "on" and len(frames) >= 1) or (sheet_mode == "auto" and len(frames) >= 4)
-        if should_sheet:
+        if frames:
             at_tag = f"{_fmt_range_tag(frames[0][0])}_{_fmt_range_tag(frames[-1][0])}"
             crop_pairs = [(item["t"], item["crop_file"]) for item in frame_items if item.get("crop_file")]
-            if crop_parsed and crop_pairs:
-                from PIL import Image
-                first_w = first_h = 0
-                try:
-                    with Image.open(crop_pairs[0][1]) as _im0:
-                        first_w, first_h = _im0.size
-                except Exception:
-                    first_w = first_h = 0
-                if first_h > 0 and (first_w / float(first_h)) > 2.5:
-                    strip_items = []
-                    try:
-                        for t_c, cp_path in crop_pairs:
-                            with Image.open(cp_path) as _cim:
-                                strip_items.append((t_c, _cim.copy()))
-                        sheets, sheet_meta = render_subtitle_strip_sheets(
-                            strip_items,
-                            outdir / "sheets",
-                            rows_per_sheet=16,
-                            max_sheets=3,
-                            strip_width=960,
-                            prefix=f"at_{at_tag}_crop",
-                        )
-                        sheet_meta["mode"] = "crop_strips"
-                    finally:
-                        for _, _sim in strip_items:
-                            try:
-                                _sim.close()
-                            except Exception:
-                                pass
-                else:
-                    sheets, sheet_meta = build_contact_sheets(
-                        crop_pairs, outdir / "sheets", prefix=f"at_{at_tag}_crop"
-                    )
-                    sheet_meta["mode"] = "crop_grid"
-            else:
-                sheets, sheet_meta = build_contact_sheets(frames, outdir / "sheets", prefix=f"at_{at_tag}")
-                if sheet_meta:
-                    sheet_meta["mode"] = "grid"
+            sheets, sheet_meta = _build_spot_sheets(
+                frames,
+                crop_pairs,
+                outdir / "sheets",
+                prefix=f"at_{at_tag}",
+                make_sheet=make_sheet,
+                crop_parsed=crop_parsed,
+                min_auto_frames=4,
+                min_auto_crop_strips=4,
+            )
             if sheets:
                 log(f"      已生成定点联系表 {len(sheets)} 张 → {sheets[0]}")
 
@@ -1372,7 +1508,25 @@ def _collect_existing_frames(archive_dir: Path, meta: dict):
 
 
 def _norm_sub_text(s: str) -> str:
-    return re.sub(r"\s+", "", str(s or "")).lower()
+    raw = str(s or "").lower()
+    clean = re.sub(r"[\W_]+", "", raw)
+    if clean:
+        return clean
+    return re.sub(r"\s+", "", raw)
+
+
+def _select_spread_hits(hits: list, max_hits: int) -> list:
+    """Keep up to max_hits evenly spread across first/middle/last occurrences."""
+    if not hits:
+        return []
+    cap = max(1, int(max_hits))
+    n = len(hits)
+    if n <= cap:
+        return list(hits)
+    if cap == 1:
+        return [hits[0]]
+    idx = sorted(set(round(i * (n - 1) / (cap - 1)) for i in range(cap)))
+    return [hits[i] for i in idx]
 
 
 def _seg_fields(seg):
@@ -1387,40 +1541,63 @@ def _seg_fields(seg):
     return 0.0, 0.0, ""
 
 
-def _match_segments_for_term(segments, term: str, max_hits: int = 3):
+def _match_segments_for_term_stats(segments, term: str, max_hits: int = 3):
     q = _norm_sub_text(term)
     if not q:
-        return []
+        return [], []
     parsed = [_seg_fields(s) for s in (segments or [])]
     parsed = [(f, to, txt) for (f, to, txt) in parsed if txt]
+    n_p = len(parsed)
+
+    def _ctx_at(idx_prev: int, idx_next: int):
+        cb = parsed[idx_prev][2][:80] if 0 <= idx_prev < n_p else ""
+        ca = parsed[idx_next][2][:80] if 0 <= idx_next < n_p else ""
+        return cb, ca
 
     raw_hits = []
-    for f, to, txt in parsed:
+    for i, (f, to, txt) in enumerate(parsed):
         if q in _norm_sub_text(txt):
             mid = round((f + to) / 2.0, 2) if to >= f else round(f, 2)
-            raw_hits.append({"start": round(f, 2), "end": round(to, 2), "t": mid, "text": txt})
+            cb, ca = _ctx_at(i - 1, i + 1)
+            raw_hits.append({
+                "start": round(f, 2),
+                "end": round(to, 2),
+                "t": mid,
+                "text": txt,
+                "context_before": cb,
+                "context_after": ca,
+            })
 
     if not raw_hits:
-        for i in range(len(parsed) - 1):
+        for i in range(n_p - 1):
             f1, to1, t1 = parsed[i]
             f2, to2, t2 = parsed[i + 1]
             if q in _norm_sub_text(t1 + t2):
                 boundary = round(to1 if to1 > 0 else (f1 + to2) / 2.0, 2)
+                cb, ca = _ctx_at(i - 1, i + 2)
                 raw_hits.append({
                     "start": round(f1, 2),
                     "end": round(max(to1, to2), 2),
                     "t": boundary,
                     "text": f"{t1}{t2}",
+                    "context_before": cb,
+                    "context_after": ca,
                 })
 
-    deduped = []
+    deduped_all = []
     for h in raw_hits:
-        if deduped and abs(h["t"] - deduped[-1]["t"]) < 3.0:
+        if deduped_all and abs(h["t"] - deduped_all[-1]["t"]) < 3.0:
             continue
-        deduped.append(h)
-        if len(deduped) >= max_hits:
-            break
-    return deduped
+        deduped_all.append(h)
+
+    all_hit_times = [round(float(h["t"]), 2) for h in deduped_all]
+    selected = _select_spread_hits(deduped_all, max_hits=max_hits)
+    return selected, all_hit_times
+
+
+def _match_segments_for_term(segments, term: str, max_hits: int = 3):
+    selected, _ = _match_segments_for_term_stats(segments, term, max_hits=max_hits)
+    return selected
 
 
 def find_and_grab(
@@ -1432,6 +1609,7 @@ def find_and_grab(
     reuse_tol: float = 2.0,
     max_per_term: int = 3,
     gap: float = 0.5,
+    make_sheet: str = "auto",
 ):
     """Locate terms in archived meta.json subtitle segments, reuse nearby frames or grab missing ones."""
     terms = []
@@ -1465,13 +1643,18 @@ def find_and_grab(
     duration = float(info.get("duration") or (meta.get("probe") or {}).get("duration") or 0.0)
 
     term_hits = {}
+    term_summary = {}
     unmatched = []
     target_pool = []
     for term in terms:
-        hits = _match_segments_for_term(segments, term, max_hits=max_per_term) if segments else []
+        hits, all_hit_times = (
+            _match_segments_for_term_stats(segments, term, max_hits=max_per_term)
+            if segments
+            else ([], [])
+        )
         if not hits and chapters_pool:
             q_norm = _norm_sub_text(term)
-            ch_hits = []
+            ch_hits_all = []
             for ch, ch_src in chapters_pool:
                 ch_title = str(ch.get("title") or ch.get("content") or "").strip()
                 if ch_title and q_norm in _norm_sub_text(ch_title):
@@ -1486,20 +1669,33 @@ def find_and_grab(
                         if duration > 0.2:
                             shifted = min(shifted, duration - 0.15)
                         target_t = round(max(st_t, shifted), 2)
-                    ch_hits.append({
+                    ch_hits_all.append({
                         "start": st_t,
                         "end": en_t,
                         "t": target_t,
                         "text": ch_title,
+                        "context_before": "",
+                        "context_after": "",
                         "source": ch_src,
                     })
-                    if len(ch_hits) >= max_per_term:
-                        break
-            hits = ch_hits
+            all_hit_times = [round(float(item["t"]), 2) for item in ch_hits_all]
+            hits = _select_spread_hits(ch_hits_all, max_hits=max_per_term)
         if not hits:
             unmatched.append(term)
+            term_summary[term] = {
+                "total_hits": 0,
+                "selected_hits": 0,
+                "all_hit_times": [],
+                "truncated": False,
+            }
             continue
         term_hits[term] = hits
+        term_summary[term] = {
+            "total_hits": len(all_hit_times),
+            "selected_hits": len(hits),
+            "all_hit_times": all_hit_times,
+            "truncated": len(all_hit_times) > len(hits),
+        }
         for h in hits:
             targets = expand_with_pad([h["t"]], pad_sec=pad_val, duration=duration)
             h["target_points"] = targets
@@ -1558,6 +1754,8 @@ def find_and_grab(
     crop_cache = {}
     crops_all = []
     matches = []
+    seen_fp = {}
+    seen_cp = {}
     for term in terms:
         if term not in term_hits:
             continue
@@ -1568,13 +1766,18 @@ def find_and_grab(
                 if not rec or not rec.get("file"):
                     continue
                 entry = dict(rec)
+                fp = entry["file"]
+                ft = float(entry.get("t") or 0.0)
+                if fp and fp not in seen_fp and Path(fp).is_file():
+                    seen_fp[fp] = (ft, fp)
                 if crop_parsed:
-                    fp = entry["file"]
                     if fp not in crop_cache:
                         cp = crop_frame_file(fp, crop_parsed, archive_dir / "crops")
                         crop_cache[fp] = cp
                         crops_all.append(cp)
                     entry["crop_file"] = crop_cache[fp]
+                    if crop_cache[fp] not in seen_cp and Path(crop_cache[fp]).is_file():
+                        seen_cp[crop_cache[fp]] = (ft, crop_cache[fp])
                 frames_out.append(entry)
             matches.append({
                 "term": term,
@@ -1582,9 +1785,29 @@ def find_and_grab(
                 "segment_start": h["start"],
                 "segment_end": h["end"],
                 "segment_text": h["text"],
+                "context_before": h.get("context_before") or "",
+                "context_after": h.get("context_after") or "",
                 "source": h.get("source") or "subtitle",
                 "frames": frames_out,
             })
+
+    spot_frame_pairs = sorted(seen_fp.values(), key=lambda x: x[0])
+    spot_crop_pairs = sorted(seen_cp.values(), key=lambda x: x[0])
+    sheets, sheet_meta = [], {}
+    if spot_frame_pairs:
+        find_tag = f"{_fmt_range_tag(spot_frame_pairs[0][0])}_{_fmt_range_tag(spot_frame_pairs[-1][0])}"
+        sheets, sheet_meta = _build_spot_sheets(
+            spot_frame_pairs,
+            spot_crop_pairs,
+            archive_dir / "sheets",
+            prefix=f"find_{find_tag}",
+            make_sheet=make_sheet,
+            crop_parsed=crop_parsed,
+            min_auto_frames=4,
+            min_auto_crop_strips=2,
+        )
+        if sheets:
+            log(f"[--find] 已生成结果拼图 {len(sheets)} 张 → {sheets[0]}")
 
     return {
         "ok": True,
@@ -1596,9 +1819,12 @@ def find_and_grab(
         "pad": pad_val,
         "reused_count": len(reused_files),
         "grabbed_count": len(grabbed_files),
+        "term_summary": term_summary,
         "matches": matches,
         "unmatched_terms": unmatched,
         "crops": crops_all,
+        "contact_sheets": sheets,
+        "sheet_layout": sheet_meta,
     }
 
 
@@ -1878,6 +2104,7 @@ def main():
     ap.add_argument("--gap", type=float, default=0.5, help="B站取帧间隔秒数")
     ap.add_argument("--at", default=None, help="按指定时间点补抽原图（逗号分隔，支持秒数或 mm:ss，如 02:40,165.5），跳过全片探路")
     ap.add_argument("--find", default=None, help="在已归档字幕 segments 中反查可疑词精确时间并优先复用或补抽原帧（逗号分隔）")
+    ap.add_argument("--max-hits", type=int, default=3, help="配合 --find 指定每个关键词最多抽取的命中处数（默认 3，全片跨度均匀代表抽样）")
     ap.add_argument("--range", dest="time_range", default=None, help="按时间区间局部高密度下钻（如 35:00-55:00），免重下整片并输出独立区间联系表")
     ap.add_argument("--pad", type=float, default=0.0, help="配合 --at 或 --find，在目标时刻前后扩展 ±N 秒包络帧")
     ap.add_argument("--crop", default=None, help="配合 --at / --find / --range 裁切放大局部区域（bottom/top/center/left/right 或 x,y,w,h）")
@@ -1888,12 +2115,20 @@ def main():
     ap.add_argument("--no-snap", action="store_true", help="关闭稳态帧对齐（直接取变化峰值）")
     ap.add_argument("--dry", action="store_true", help="只检测不取帧")
     ap.add_argument("--force", action="store_true", help="已有帧也重跑")
+    ap.add_argument("--cookies-from-browser", default=None, help="显式指定 yt-dlp 读取哪个浏览器的 Cookie（如 chrome/edge/firefox，默认不自动读取）")
+    ap.add_argument("--cookies", default=None, help="显式指定 yt-dlp 使用的 Netscape 格式 cookies.txt 文件路径")
+    ap.add_argument("--proxy", default=None, help="显式指定外链与 yt-dlp 请求使用的代理地址（如 http://127.0.0.1:7890）")
     ap.add_argument("--json", action="store_true", help="以 JSON 格式输出摘要到 stdout（适合 Agent 调用）")
     a = ap.parse_args()
 
     global _LOG_TO_STDERR
     prev_log_mode = _LOG_TO_STDERR
     _LOG_TO_STDERR = bool(a.json)
+    prev_yt_opts = ys.set_runtime_options(
+        cookies_from_browser=a.cookies_from_browser,
+        cookies=a.cookies,
+        proxy=a.proxy,
+    )
     try:
         modes_active = sum(1 for x in (a.at, a.find, a.time_range) if x is not None)
         if modes_active > 1:
@@ -1902,7 +2137,13 @@ def main():
         src = bc.extract_source(a.source)
         out_root = Path(a.out) if a.out else bc.default_out_root()
         if a.find is not None:
-            res = find_and_grab(src, out_root, a.find, pad=a.pad, crop_spec=a.crop, gap=a.gap)
+            sheet_mode = "off" if a.no_sheet else a.sheet
+            res = find_and_grab(
+                src, out_root, a.find,
+                pad=a.pad, crop_spec=a.crop,
+                max_per_term=max(1, int(a.max_hits or 3)),
+                gap=a.gap, make_sheet=sheet_mode,
+            )
             if a.json:
                 print(json.dumps(res, ensure_ascii=False))
             else:
@@ -1999,6 +2240,7 @@ def main():
             bc.safe_print(f"[失败] {e}", stream=sys.stderr)
         return 1
     finally:
+        ys.restore_runtime_options(prev_yt_opts)
         _LOG_TO_STDERR = prev_log_mode
 
 

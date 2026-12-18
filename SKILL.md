@@ -18,9 +18,9 @@ description: >-
 | 需求类型 | 命令入口 | 说明 |
 |---|---|---|
 | **只看画面**（穿搭、舞蹈、动作、镜头构图、UI 操作录屏） | `python scripts/video_scene_frames.py <src> --json` | 不取字幕，直接分块差分抽帧 + 拼联系表 |
-| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md`（支持 `?t=` 焦点时间、多 P/合集提示、课代表时间轴与弹幕高能参考；纯音频自动跳过抽帧） |
+| **既听内容又看画面**（教程、评测、知识讲解、资讯） | `python scripts/video_digest.py <src> --json` | 平台字幕 + 画面帧 + 字幕对齐的 `index.md`（支持 `?t=` 焦点、多 P/合集、简介/评论区时间轴与弹幕高能；重跑 `--no-frames` 档案或登录后重跑自动最小补缺） |
 | **只查 B 站多 P / 合集或外部播单目录** | `python scripts/video_digest.py <src> --list-pages --json` 或 `--no-frames --json` | 免 `ffmpeg` 快速看多 P / 合集 / Playlist 清单，或只拉字幕整理 `index.md`（纯合集/播单链会自动转目录模式） |
-| **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 从归档字幕（无命中时回退章节/课代表时间轴）反查精确秒数，复用或补抽高清帧并输出底部放大裁切图 |
+| **校对 AI 字幕错字 / 看清小字** | `python scripts/video_scene_frames.py <档案目录或原链> --find "词1,词2" --crop bottom --json` | 忽略标点反查（默认跨片均匀取 `3` 处，可用 `--max-hits` 调整，并返回 `total_hits` 与上下句）；复用或补抽高清帧，`≥2` 张同步拼竖向条带放大图 |
 | **局部区间高密度下钻** | `python scripts/video_scene_frames.py <档案目录或原链> --range 35:00-55:00 --json` | 零整片重下，仅通过远程 Range 局部扫描指定时间段，复用已有帧并输出独立区间联系表 |
 | **按时间点补抽原图** | `python scripts/video_scene_frames.py <src> --at 02:40,02:45 --crop bottom --json` | 跳过全片探路，直接截取指定 1080p 原帧（`≥4` 张默认自动拼 `sheets/at_*.jpg` 联系表，可用 `--sheet on/off` 或 `--no-sheet` 控制） |
 
@@ -40,9 +40,9 @@ description: >-
    python scripts/video_digest.py "https://v.douyin.com/Example123/" --json           # 或整段分享口令
    python scripts/video_digest.py "/path/to/video.mp4" --json
    ```
-   全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。
+   全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。外链站点仅在显式传入 `--cookies-from-browser` / `--cookies` / `--proxy`（或设置 `VIDEO_DIGEST_YTDLP_*` / `VIDEO_DIGEST_PROXY`）时启用认证或代理，绝不自动读取浏览器 Cookie。
 
-2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`sections`、`media_kind`、`focus_time`。
+2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`sections`、`media_kind`、`focus_time`、`cache_upgraded`。
 
 3. **渐进式阅读与画字互校**：
    - **看图顺序**：先看 `contact_sheets` 把握全片节奏，再按需读 `frames/` 中对应秒数原图；若返回 `subtitle_strips` 可顺手通扫硬字幕（误触装饰条忽略即可，下次加 `--no-subtitle-strip`）。

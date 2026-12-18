@@ -30,9 +30,9 @@ Lightweight video-reading Agent Skill & CLI for AI Agents — turn Bilibili, Dou
 | :--- | :--- | :--- |
 | **Low-Bandwidth Dual Stream** | Shared across Bilibili, Douyin & YouTube/`yt-dlp` HTTP streams: scans a low-res probe (`360p/540p`), then fetches `1080p` keyframes via HTTP Range; short clips or low-bitrate talks (cost-modeled up to `45 MB`) pull a single stream once | Avoids full 1080p/4K pulls on long talks while eliminating slow Range seeks on mid-length lectures |
 | **Minimal Local Footprint** | Prioritizes platform subtitles and burned-in subtitle crops without local Whisper or OCR by default; requires only `ffmpeg` and 3 lightweight Python packages (`numpy`, `Pillow`, `qrcode`), plus `--doctor` diagnostics | No GPU/VRAM overhead, zero heavy ML downloads by default (`--whisper` stays opt-in) |
-| **Token-Efficient Keyframes & Drill-Down** | 8×8 grid diff (portrait `144×256` / landscape `256×144`) + visual cue boost + `>= 3 min` round-robin normalization + 6-frame dedupe with `4×4` local-block guard (protects small slide/UI edits); `--json` exposes `sections` mapping (`Lx–Ly` + matching sheet) and `--range` drill-down | Prevents montage intros from starving lecture slides and avoids reading all sheets upfront |
+| **Token-Efficient Keyframes & Drill-Down** | 8×8 grid diff (portrait `144×256` / landscape `256×144`) + visual cue boost + fade-avoiding chapter anchors + protected `?t=`/anchor dedupe + `>= 3 min` round-robin + `4×4` local-block guard; `--json` exposes `sections` (`Lx–Ly` + sheet) and `--range` drill-down | Prevents montage intros from starving lecture slides and protects key transitions from dedupe/budget pruning |
 | **Cross-Checking AI Subtitles** | Zero-OCR edge-diff detector renders `<= 3` hard-subtitle strip sheets at zero extra network cost (auto-skipped when absent); `--find --crop bottom` zooms into suspicious terms | Catches homophone errors, commands, and numbers without sending dozens of full-resolution images |
-| **Share-Text Parsing & Cross-Agent** | Accepts raw Bilibili/Douyin share text; recognizes `?t=` focus timestamps, Bilibili multi-part/collections, comment timelines, danmaku peaks, direct HTTP media, audio-only fallback, and YouTube playlists | Pure `SKILL.md` + CLI — no screen recording permission or specific IDE required |
+| **Share-Text Parsing & Cross-Agent** | Accepts raw Bilibili/Douyin share text; recognizes `?t=` focus timestamps, Bilibili multi-part/collections, description & comment timelines, danmaku peaks, incremental cache upgrades, direct HTTP media, audio-only fallback, and YouTube playlists | Pure `SKILL.md` + CLI — no screen recording permission or specific IDE required |
 
 ---
 
@@ -48,9 +48,9 @@ A typical archive pairs an adaptive timestamped contact sheet (`sheets/sheet_01.
 
 | Source | Out-of-the-Box Capabilities | Optional Enhancements |
 | :--- | :--- | :--- |
-| **Bilibili** (URL / `b23.tv` / share text / `?p=N` / collections) | Login-free probing, `?t=` focus frames, multi-part & collection TOC (`--list-pages`), chapters & comment timelines, danmaku spikes (`--no-danmaku` to skip), official AI summary, pinned/top comments | Scan QR login once (`bili_login.py`) for Bilibili AI subtitles and `1080p` streams |
-| **Douyin** (share text / `v.douyin.com` / video / image post) | Login-free stdlib resolver: concurrent stream probing, single-stream short-clip fast path, ffmpeg-free contact sheets for image posts | `--whisper` for local ASR when no captions exist |
-| **YouTube, Playlists & Direct HTTP** (`yt-dlp` optional) | Direct `.mp4`/`.mp3` HTTP Range probing without `yt-dlp`; prefers manual captions over auto-translate, preserves original language, formats Latin captions cleanly, extracts chapters & playlists | `--whisper` fallback when no platform captions exist |
+| **Bilibili** (URL / `b23.tv` / share text / `?p=N` / collections) | Login-free probing, `?t=` focus frames, multi-part & collection TOC (`--list-pages`), official/description/comment timelines, danmaku spikes (`--no-danmaku` to skip), official AI summary, pinned/top comments | Scan QR login once (`bili_login.py`) for AI subtitles & `1080p` (rerunning an archive upgrades missing subs without re-extracting frames) |
+| **Douyin** (share text / `v.douyin.com` / video / image post) | Login-free stdlib resolver: concurrent probing, single-stream short-clip fast path, description timelines, ffmpeg-free contact sheets for image posts | `--whisper` for local ASR when no captions exist |
+| **YouTube, Playlists & Direct HTTP** (`yt-dlp` optional) | Direct `.mp4`/`.mp3` HTTP Range probing without `yt-dlp`; prefers manual captions over auto-translate, preserves original language, extracts chapters/description timelines & playlists, dual-stream Range | Explicit `--cookies-from-browser`/`--cookies`/`--proxy` (never reads browser cookies by default) & `--whisper` fallback |
 | **Local Video & Audio** (`.mp4`, `.mkv`, `.mp3`, etc.) | Auto-discovers sidecar (`.srt`/`.vtt`/`.ass`) and embedded text soft subtitles; block-diff keyframe extraction, contact sheets, strips; audio-only inputs skip frames cleanly (`media_kind: "audio"`) | `--whisper` local transcription with timestamps |
 
 ---
@@ -151,9 +151,11 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 | `--no-danmaku` | `video_digest.py` | Skip Bilibili public danmaku peak detection |
 | `--max-frames` | Both | Keyframe cap (auto-scales: 8–18 for ≤60s, 40/60 for 1–20m, 54/72/90 for 20m+) |
 | `--range "35:00-55:00"` | `video_scene_frames.py` | Remote HTTP Range drill-down on an interval without re-downloading full video or overwriting `meta.json` |
-| `--find "term1,term2"` | `video_scene_frames.py` | Look up terms in archived subtitle segments (falls back to chapters/comment timeline), reuse existing frames or seek missing timestamps |
+| `--find "term1,term2"` | `video_scene_frames.py` | Punctuation-insensitive lookup across archived subtitles (falls back to chapters/description/comment timelines); spreads hits across the video (`--max-hits`), returns `total_hits` & context, and auto-strips wide `--crop bottom` hits at ≥2 frames |
+| `--max-hits` | `video_scene_frames.py` | Maximum distributed hits per keyword for `--find` (default `3`) |
 | `--at "02:40,165.5"` | `video_scene_frames.py` | Extract exact full-res frames at given timestamps (pairs with `--pad`, `--crop`, and auto contact sheet at ≥4 frames; vertical strips for wide crops like `bottom`) |
-| `--sheet auto\|on\|off` / `--no-sheet` | `video_scene_frames.py` | Control isolated `sheets/at_*.jpg` contact sheet generation for `--at` |
+| `--sheet auto\|on\|off` / `--no-sheet` | `video_scene_frames.py` | Control isolated contact sheet generation for `--at` and `--find` |
+| `--cookies-from-browser` / `--cookies` / `--proxy` | Both | Explicitly pass browser cookies, `cookies.txt`, or proxy for `yt-dlp`/external URLs (or via `VIDEO_DIGEST_YTDLP_*` / `VIDEO_DIGEST_PROXY`; never reads browser cookies implicitly) |
 | `--subtitle-strip auto\|on\|off` | Both | Generate `<= 3` hard-subtitle strip sheets (`video_digest.py` defaults to `auto`) |
 | `--whisper` | `video_digest.py` | Optional local speech-to-text via `faster-whisper` when no platform subtitles exist |
 | `--json` | Both | Send progress logs to `stderr` and emit single-line JSON to `stdout` |

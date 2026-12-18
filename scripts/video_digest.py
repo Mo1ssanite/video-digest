@@ -101,6 +101,8 @@ def gather_bili(
             chapters = bc.get_chapters(bvid, cid, cookie)
     else:
         chapters = []
+    if not chapters and desc:
+        chapters = bc.extract_text_timeline(desc, duration=duration, source="description")
     official_summary = bc.get_official_summary(bvid, cid, up_mid, cookie) if include_summary else None
     comment_timeline = []
     comments = []
@@ -184,7 +186,8 @@ def fetch_ytdlp_subtitles(url, workdir, timeout=60, url_meta=None):
                 hdrs = dict(track.get("headers") or {})
                 hdrs.setdefault("User-Agent", bc.UA)
                 req = urllib.request.Request(track["url"], headers=hdrs)
-                with urllib.request.urlopen(req, timeout=15) as resp:
+                px = vsf.ys.get_runtime_options().get("proxy", "") if hasattr(vsf, "ys") else ""
+                with (vsf.ys.urlopen_with_proxy(req, timeout=15) if px else urllib.request.urlopen(req, timeout=15)) as resp:
                     raw = _decode_http_bytes(resp.read(), resp.headers.get("Content-Encoding") or "")
                 segs = bc.parse_subtitle_text(raw, "." + str(track.get("ext") or "vtt"))
                 if segs:
@@ -203,6 +206,7 @@ def fetch_ytdlp_subtitles(url, workdir, timeout=60, url_meta=None):
                 old_f.unlink()
             except OSError:
                 pass
+        extra_yt = vsf.ys.ytdlp_extra_args() if hasattr(vsf, "ys") else []
         cmd = [
             "yt-dlp",
             "--skip-download",
@@ -211,6 +215,7 @@ def fetch_ytdlp_subtitles(url, workdir, timeout=60, url_meta=None):
             "--sub-format", "vtt/srt/ass/best",
             "--no-playlist",
             "--no-warnings",
+            *extra_yt,
             "-o", tmpl,
             str(url),
         ]
@@ -219,6 +224,9 @@ def fetch_ytdlp_subtitles(url, workdir, timeout=60, url_meta=None):
         except Exception:
             return None
         if r.returncode != 0 and not list(workdir.glob("sub.*")):
+            diag = vsf.ys.classify_ytdlp_error(getattr(r, "stderr", "")) if hasattr(vsf, "ys") else ""
+            if diag:
+                vsf.ys._LAST_YTDLP_ERROR = diag
             return None
         sub_files = [
             p for p in workdir.glob("sub.*")
@@ -433,6 +441,12 @@ def gather_douyin(
             if tmp_w and tmp_w.exists():
                 shutil.rmtree(tmp_w, ignore_errors=True)
 
+    dy_dur = float(parsed.get("duration") or 0.0)
+    dy_desc = parsed.get("desc") or ""
+    dy_chapters = list(parsed.get("chapters") or [])
+    if not dy_chapters and dy_desc:
+        dy_chapters = bc.extract_text_timeline(dy_desc, duration=dy_dur, source="description")
+
     info = {
         "kind": "douyin_images" if is_images else "douyin",
         "media_kind": parsed.get("media_kind") or "video",
@@ -444,10 +458,10 @@ def gather_douyin(
         "cid": None,
         "title": parsed["title"],
         "author": parsed.get("author") or "",
-        "duration": float(parsed.get("duration") or 0.0),
-        "desc": parsed.get("desc") or "",
+        "duration": dy_dur,
+        "desc": dy_desc,
         "stats": parsed.get("stats") or {},
-        "chapters": parsed.get("chapters") or [],
+        "chapters": dy_chapters,
         "transcript": text,
         "segments": segs,
         "sub_src": src_label,
@@ -606,7 +620,9 @@ def render_md(info, frames, points):
     comment_timeline = info.get("comment_timeline") or []
     page = info.get("page") or 1
     if chapters:
-        lines += ["## 视频章节", ""]
+        ch_src = chapters[0].get("source") if isinstance(chapters[0], dict) else ""
+        ch_heading = "## 视频章节（提取自简介）" if ch_src == "description" else "## 视频章节"
+        lines += [ch_heading, ""]
         for ch in chapters:
             t_ch = float(ch.get("from") or 0)
             ts_str = bc.format_ts_label(t_ch)
@@ -765,6 +781,95 @@ def _compact_sections(sections: list) -> list:
     return out
 
 
+def _prepare_frame_hints(info: dict, subtitle_strip: str = "auto", no_subtitle_strip: bool = False):
+    chapters_raw = info.get("chapters") or []
+    comment_tl = info.get("comment_timeline") or []
+    dm_peaks = info.get("danmaku_peaks") or []
+    must_anchors = [c["from"] for c in chapters_raw if isinstance(c, dict) and c.get("from") is not None]
+    extra_cues = [float(p["t"]) for p in dm_peaks if isinstance(p, dict) and p.get("t") is not None]
+    if not chapters_raw and comment_tl:
+        extra_cues.extend(float(c["from"]) for c in comment_tl if isinstance(c, dict) and c.get("from") is not None)
+        if len(comment_tl) <= 10:
+            must_anchors.extend(c["from"] for c in comment_tl if isinstance(c, dict) and c.get("from") is not None)
+        else:
+            step = (len(comment_tl) - 1) / 9.0
+            for i_c in range(10):
+                c_it = comment_tl[int(round(i_c * step))]
+                if isinstance(c_it, dict) and c_it.get("from") is not None:
+                    must_anchors.append(c_it["from"])
+    if not info.get("transcript") and not chapters_raw and dm_peaks:
+        top_dm = sorted(dm_peaks, key=lambda x: x.get("count") or 0, reverse=True)[:3]
+        must_anchors.extend(float(p["t"]) for p in top_dm if p.get("t") is not None)
+
+    if info.get("media_kind") == "images":
+        eff_strip = "off"
+    elif no_subtitle_strip or subtitle_strip == "off":
+        eff_strip = "off"
+    elif subtitle_strip == "on":
+        eff_strip = "on"
+    else:
+        eff_strip = "auto" if info.get("sub_src") in ("AI字幕", "无字幕") else "off"
+    return must_anchors, extra_cues, eff_strip
+
+
+def _build_digest_json(
+    probe_dir: Path,
+    folder_name: str,
+    info: dict,
+    frames: list,
+    sheets: list,
+    layout: dict,
+    sub_strips: list,
+    *,
+    meta_path: Path = None,
+    hard_sub_det=None,
+    anonymous_bili: bool = False,
+    focus_time=None,
+    focus_frame: str = None,
+    focus_updated: bool = False,
+    cache_upgraded: list = None,
+    skipped: bool = False,
+) -> dict:
+    """Build unified single-line --json payload across fresh, cache-upgraded, focus-updated, and skipped exits."""
+    m_path = meta_path if meta_path is not None else (probe_dir / "meta.json")
+    payload = {
+        "ok": True,
+        "name": folder_name,
+        "out_dir": str(probe_dir),
+        "index_md": str(probe_dir / "index.md"),
+        "meta_json": str(m_path) if m_path.exists() else None,
+        "contact_sheets": list(sheets or []),
+        "sheet_layout": layout or {},
+        "subtitle_strips": list(sub_strips or []),
+        "hard_sub_detection": hard_sub_det if hard_sub_det is not None else info.get("hard_sub_detection"),
+        "frame_count": len(frames or []),
+        "subtitle_source": info.get("sub_src") or "",
+        "subtitle_chars": len(info.get("transcript") or ""),
+        "video_kind": info.get("video_kind"),
+        "media_kind": info.get("media_kind") or "video",
+        "duration": info.get("duration"),
+        "total_pages": int(info.get("total_pages") or 1),
+        "pages": info.get("pages") or [],
+        "is_long_video": bool(info.get("sections")),
+        "sections_count": len(info.get("sections") or []),
+        "sections": _compact_sections(info.get("sections") or []),
+        "chapters_count": len(info.get("chapters") or []),
+        "comment_timeline_count": len(info.get("comment_timeline") or []),
+        "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
+        "focus_time": focus_time if focus_time is not None else info.get("focus_time"),
+        "focus_frame": focus_frame,
+        "comments_count": len(info.get("comments") or []),
+        "has_official_summary": bool(info.get("official_summary")),
+        "anonymous_bili": bool(anonymous_bili),
+        "skipped": bool(skipped),
+    }
+    if focus_updated:
+        payload["focus_updated"] = True
+    if cache_upgraded:
+        payload["cache_upgraded"] = list(cache_upgraded)
+    return payload
+
+
 def _emit_json(payload: dict):
     print(json.dumps(payload, ensure_ascii=False))
 
@@ -804,6 +909,17 @@ def run_doctor() -> dict:
     else:
         cred_src = "none"
 
+    yt_opts = vsf.ys.get_runtime_options() if hasattr(vsf, "ys") else {"cookies_from_browser": "", "cookies": "", "proxy": ""}
+    ck_file_cfg = bool(yt_opts.get("cookies"))
+    ck_file_exists = bool(ck_file_cfg and Path(yt_opts["cookies"]).expanduser().is_file())
+    ytdlp_options = {
+        "cookies_from_browser": yt_opts.get("cookies_from_browser") or None,
+        "cookies_file_configured": ck_file_cfg,
+        "cookies_file_exists": ck_file_exists,
+        "proxy_configured": bool(yt_opts.get("proxy")),
+        "auto_read_browser_cookies": False,
+    }
+
     hints = []
     if missing_required:
         hints.append("安装轻量必需依赖: pip install -r requirements.txt")
@@ -811,6 +927,8 @@ def run_doctor() -> dict:
         hints.append(f"安装 ffmpeg/ffprobe: {bc.ffmpeg_install_hint()}")
     if not has_cookie:
         hints.append("如需解锁 B 站 AI 字幕与稳定 1080p，可按需扫码登录: python scripts/bili_login.py --start --json")
+    if ck_file_cfg and not ck_file_exists:
+        hints.append("已配置 VIDEO_DIGEST_YTDLP_COOKIES 或 --cookies，但目标文件不存在，请检查路径")
 
     return {
         "ok": True,
@@ -836,6 +954,7 @@ def run_doctor() -> dict:
             "cred_file_exists": cred_path.is_file(),
             "online_check_cmd": "python scripts/bili_login.py --check --diagnose --json",
         },
+        "ytdlp_options": ytdlp_options,
         "hints": hints,
     }
 
@@ -863,6 +982,9 @@ def main():
     )
     ap.add_argument("--no-subtitle-strip", action="store_true", help="关闭底部硬字幕条带拼图")
     ap.add_argument("--force", action="store_true", help="已有档案也重跑")
+    ap.add_argument("--cookies-from-browser", default=None, help="显式指定 yt-dlp 读取哪个浏览器的 Cookie（如 chrome/edge/firefox，默认不自动读取）")
+    ap.add_argument("--cookies", default=None, help="显式指定 yt-dlp 使用的 Netscape 格式 cookies.txt 文件路径")
+    ap.add_argument("--proxy", default=None, help="显式指定外链与 yt-dlp 请求使用的代理地址（如 http://127.0.0.1:7890）")
     ap.add_argument("--json", action="store_true", help="以 JSON 格式输出摘要到 stdout（适合 Agent 调用）")
     a = ap.parse_args()
 
@@ -870,6 +992,11 @@ def main():
     prev_vd_log = _LOG_TO_STDERR
     prev_vsf_log = vsf._LOG_TO_STDERR
     prev_vsf_cookie = vsf._COOKIE
+    prev_yt_opts = vsf.ys.set_runtime_options(
+        cookies_from_browser=a.cookies_from_browser,
+        cookies=a.cookies,
+        proxy=a.proxy,
+    ) if hasattr(vsf, "ys") else None
     _LOG_TO_STDERR = bool(a.json)
     vsf._LOG_TO_STDERR = bool(a.json)
 
@@ -888,6 +1015,8 @@ def main():
                     log(f"建议: {h}")
             return 0
         finally:
+            if prev_yt_opts is not None and hasattr(vsf, "ys"):
+                vsf.ys.restore_runtime_options(prev_yt_opts)
             _LOG_TO_STDERR = prev_vd_log
             vsf._LOG_TO_STDERR = prev_vsf_log
             vsf._COOKIE = prev_vsf_cookie
@@ -901,6 +1030,8 @@ def main():
                 print(f"[失败] {msg}", file=sys.stderr)
             return 1
         finally:
+            if prev_yt_opts is not None and hasattr(vsf, "ys"):
+                vsf.ys.restore_runtime_options(prev_yt_opts)
             _LOG_TO_STDERR = prev_vd_log
             vsf._LOG_TO_STDERR = prev_vsf_log
             vsf._COOKIE = prev_vsf_cookie
@@ -977,6 +1108,7 @@ def main():
             raise RuntimeError("--list-pages 仅支持 B 站视频/合集链接、BV 号或外部播单链接")
 
         bili_view = None
+        bili_cookie = ""
         douyin_prefetched = None
         url_meta = None
         is_anonymous_bili = False
@@ -993,6 +1125,7 @@ def main():
             _, raw_cookie = bc.load_cred_optional()
             is_anonymous_bili = not bool(raw_cookie)
             effective_cookie = bc.ensure_anon_cookie(raw_cookie)
+            bili_cookie = effective_cookie
             if effective_cookie:
                 vsf._COOKIE = effective_cookie
             info, bili_view = gather_bili(
@@ -1044,6 +1177,32 @@ def main():
                             is_audio_url = True
                     except Exception:
                         duration = float(vsf.stream_duration(final_url, direct_info.get("headers") or "", 0.0) or 0.0)
+                    valid_focus = (
+                        round(float(focus_t_url), 2)
+                        if (focus_t_url is not None and 0.0 < float(focus_t_url) and (duration <= 0.0 or float(focus_t_url) <= duration))
+                        else None
+                    )
+                    probe_dir_direct = out_root / folder_name
+                    if not a.force and bc.already_processed(probe_dir_direct):
+                        _handle_cached_archive(
+                            probe_dir_direct,
+                            folder_name,
+                            src,
+                            valid_focus,
+                            fallback_info=None,
+                            bili_view=None,
+                            no_frames=bool(a.no_frames),
+                            anonymous_bili=False,
+                            as_json=bool(a.json),
+                            enable_whisper=bool(a.whisper),
+                            whisper_model=a.whisper_model,
+                            whisper_lang=a.whisper_lang,
+                            max_frames=a.max_frames,
+                            no_snap=bool(a.no_snap),
+                            subtitle_strip=a.subtitle_strip,
+                            no_subtitle_strip=bool(a.no_subtitle_strip),
+                        )
+                        return 0
                     text, sub_label, lan, segs = "", ("无字幕（直链音频）" if is_audio_url else "无字幕（直链视频）"), "", []
                     if a.whisper:
                         dl_ext = direct_info.get("ext") or ("mp3" if is_audio_url else "mp4")
@@ -1059,11 +1218,6 @@ def main():
                             text, sub_label, lan, segs = got, "Whisper", w_lan, w_segs
                         else:
                             log("[字幕] Whisper 未成功: %s" % err)
-                    valid_focus = (
-                        round(float(focus_t_url), 2)
-                        if (focus_t_url is not None and 0.0 < float(focus_t_url) and (duration <= 0.0 or float(focus_t_url) <= duration))
-                        else None
-                    )
                     info = {
                         "kind": "url",
                         "media_kind": "audio" if is_audio_url else "video",
@@ -1087,15 +1241,12 @@ def main():
                     }
                     process_src = src
                 else:
-                    bc.require_ffmpeg(need_ffprobe=True)
+                    if (not a.no_frames) or a.whisper:
+                        bc.require_ffmpeg(need_ffprobe=True)
                     tmp = Path(tempfile.mkdtemp(prefix="vd_"))
-                    log("[1/3] 获取链接元数据与平台字幕...")
+                    log("[1/3] 获取链接元数据...")
                     url_meta = vsf.ytdlp_meta(src)
                     folder_name = vsf.url_folder_name(src, url_meta)
-                    try:
-                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs", url_meta=url_meta)
-                    except TypeError:
-                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
                     probe_dir_pre = out_root / folder_name
                     if not a.force and bc.already_processed(probe_dir_pre):
@@ -1109,8 +1260,29 @@ def main():
                             no_frames=bool(a.no_frames),
                             anonymous_bili=False,
                             as_json=bool(a.json),
+                            enable_whisper=bool(a.whisper),
+                            whisper_model=a.whisper_model,
+                            whisper_lang=a.whisper_lang,
+                            max_frames=a.max_frames,
+                            no_snap=bool(a.no_snap),
+                            subtitle_strip=a.subtitle_strip,
+                            no_subtitle_strip=bool(a.no_subtitle_strip),
+                            url_meta=url_meta,
                         )
                         return 0
+
+                    if not url_meta and hasattr(vsf, "ys"):
+                        yt_err = vsf.ys.get_last_ytdlp_error()
+                        if yt_err:
+                            if a.no_frames:
+                                raise bc.BiliError(yt_err)
+                            log(f"[外链] {yt_err}")
+
+                    log("[1/3] 获取平台字幕...")
+                    try:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs", url_meta=url_meta)
+                    except TypeError:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(src, tmp / "subs")
 
                     need_whisper_dl = (not text) and bool(a.whisper)
                     local_vid = None
@@ -1139,6 +1311,10 @@ def main():
                         if (focus_t_url is not None and 0.0 < float(focus_t_url) and (duration <= 0.0 or float(focus_t_url) <= duration))
                         else None
                     )
+                    url_desc = url_meta.get("description") or ""
+                    url_chapters = list(url_meta.get("chapters") or [])
+                    if not url_chapters and url_desc:
+                        url_chapters = bc.extract_text_timeline(url_desc, duration=duration, source="description")
                     info = {
                         "kind": "url",
                         "bvid": "",
@@ -1151,8 +1327,8 @@ def main():
                         "author": url_meta.get("uploader") or "",
                         "duration": duration,
                         "focus_time": valid_focus,
-                        "desc": url_meta.get("description") or "",
-                        "chapters": url_meta.get("chapters") or [],
+                        "desc": url_desc,
+                        "chapters": url_chapters,
                         "transcript": text,
                         "segments": segs,
                         "sub_src": sub_label,
@@ -1163,6 +1339,28 @@ def main():
             else:
                 if (not a.no_frames) or a.whisper:
                     bc.require_ffmpeg(need_ffprobe=True)
+                if not a.force:
+                    probe_dir_loc = out_root / bc.out_name("", Path(src).stem)
+                    if bc.already_processed(probe_dir_loc):
+                        _handle_cached_archive(
+                            probe_dir_loc,
+                            probe_dir_loc.name,
+                            src,
+                            None,
+                            fallback_info=None,
+                            bili_view=None,
+                            no_frames=bool(a.no_frames),
+                            anonymous_bili=False,
+                            as_json=bool(a.json),
+                            enable_whisper=bool(a.whisper),
+                            whisper_model=a.whisper_model,
+                            whisper_lang=a.whisper_lang,
+                            max_frames=a.max_frames,
+                            no_snap=bool(a.no_snap),
+                            subtitle_strip=a.subtitle_strip,
+                            no_subtitle_strip=bool(a.no_subtitle_strip),
+                        )
+                        return 0
                 info = gather_local(
                     src,
                     enable_whisper=bool(a.whisper),
@@ -1189,6 +1387,16 @@ def main():
                 no_frames=bool(a.no_frames),
                 anonymous_bili=is_anonymous_bili,
                 as_json=bool(a.json),
+                enable_whisper=bool(a.whisper),
+                whisper_model=a.whisper_model,
+                whisper_lang=a.whisper_lang,
+                max_frames=a.max_frames,
+                no_snap=bool(a.no_snap),
+                subtitle_strip=a.subtitle_strip,
+                no_subtitle_strip=bool(a.no_subtitle_strip),
+                douyin_item=douyin_prefetched,
+                url_meta=url_meta,
+                cookie=bili_cookie,
             )
             return 0
 
@@ -1199,31 +1407,9 @@ def main():
         elif not a.no_frames:
             log("[抽帧] 开始...")
             try:
-                chapters_raw = info.get("chapters") or []
-                comment_tl = info.get("comment_timeline") or []
-                dm_peaks = info.get("danmaku_peaks") or []
-                must_anchors = [c["from"] for c in chapters_raw]
-                extra_cues = [float(p["t"]) for p in dm_peaks if p.get("t") is not None]
-                if not chapters_raw and comment_tl:
-                    extra_cues.extend(float(c["from"]) for c in comment_tl)
-                    if len(comment_tl) <= 10:
-                        must_anchors.extend(c["from"] for c in comment_tl)
-                    else:
-                        step = (len(comment_tl) - 1) / 9.0
-                        for i_c in range(10):
-                            must_anchors.append(comment_tl[int(round(i_c * step))]["from"])
-                if not info.get("transcript") and not chapters_raw and dm_peaks:
-                    top_dm = sorted(dm_peaks, key=lambda x: x.get("count") or 0, reverse=True)[:3]
-                    must_anchors.extend(float(p["t"]) for p in top_dm)
-
-                if info.get("media_kind") == "images":
-                    eff_strip = "off"
-                elif a.no_subtitle_strip or a.subtitle_strip == "off":
-                    eff_strip = "off"
-                elif a.subtitle_strip == "on":
-                    eff_strip = "on"
-                else:
-                    eff_strip = "auto" if info.get("sub_src") in ("AI字幕", "无字幕") else "off"
+                must_anchors, extra_cues, eff_strip = _prepare_frame_hints(
+                    info, a.subtitle_strip, bool(a.no_subtitle_strip)
+                )
 
                 got = vsf.process(
                     process_src,
@@ -1298,36 +1484,20 @@ def main():
         log("档案：%s" % md)
 
         if a.json:
-            _emit_json({
-                "ok": True,
-                "name": out.name,
-                "out_dir": str(out),
-                "index_md": str(md),
-                "meta_json": str(meta_path),
-                "contact_sheets": info.get("contact_sheets") or [],
-                "sheet_layout": info.get("sheet_layout") or {},
-                "subtitle_strips": info.get("subtitle_strips") or [],
-                "hard_sub_detection": info.get("hard_sub_detection"),
-                "frame_count": len(frames),
-                "subtitle_source": info.get("sub_src") or "",
-                "subtitle_chars": len(info.get("transcript") or ""),
-                "video_kind": info.get("video_kind"),
-                "media_kind": info.get("media_kind") or "video",
-                "duration": info.get("duration"),
-                "total_pages": int(info.get("total_pages") or 1),
-                "pages": info.get("pages") or [],
-                "is_long_video": bool(info.get("sections")),
-                "sections_count": len(info.get("sections") or []),
-                "sections": _compact_sections(info.get("sections") or []),
-                "chapters_count": len(info.get("chapters") or []),
-                "comment_timeline_count": len(info.get("comment_timeline") or []),
-                "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
-                "focus_time": info.get("focus_time"),
-                "comments_count": len(info.get("comments") or []),
-                "has_official_summary": bool(info.get("official_summary")),
-                "anonymous_bili": is_anonymous_bili,
-                "skipped": False,
-            })
+            _emit_json(_build_digest_json(
+                out,
+                out.name,
+                info,
+                frames,
+                info.get("contact_sheets") or [],
+                info.get("sheet_layout") or {},
+                info.get("subtitle_strips") or [],
+                meta_path=meta_path,
+                hard_sub_det=info.get("hard_sub_detection"),
+                anonymous_bili=is_anonymous_bili,
+                focus_time=info.get("focus_time"),
+                skipped=False,
+            ))
         return 0
     except bc.BiliError as e:
         if a.json:
@@ -1342,11 +1512,161 @@ def main():
             print("[异常] %s" % str(e)[:200], file=sys.stderr)
         return 1
     finally:
+        if prev_yt_opts is not None and hasattr(vsf, "ys"):
+            vsf.ys.restore_runtime_options(prev_yt_opts)
         _LOG_TO_STDERR = prev_vd_log
         vsf._LOG_TO_STDERR = prev_vsf_log
         vsf._COOKIE = prev_vsf_cookie
         if tmp and tmp.exists():
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _upgrade_cached_subtitles(
+    old_info: dict,
+    process_src: str,
+    *,
+    fallback_info: dict = None,
+    enable_whisper: bool = False,
+    whisper_model: str = "base",
+    whisper_lang: str = None,
+    douyin_item=None,
+    url_meta=None,
+    cookie: str = "",
+) -> bool:
+    """Populate missing subtitles into an existing archive without overwriting existing transcripts."""
+    if (old_info.get("transcript") or "").strip():
+        return False
+
+    if isinstance(fallback_info, dict):
+        fb_txt = (fallback_info.get("transcript") or "").strip()
+        for k in ("chapters", "comment_timeline", "danmaku_peaks", "official_summary", "comments", "collection", "desc", "author"):
+            if (not old_info.get(k)) and fallback_info.get(k):
+                old_info[k] = fallback_info[k]
+        if fb_txt:
+            old_info["transcript"] = fallback_info.get("transcript") or ""
+            old_info["segments"] = list(fallback_info.get("segments") or [])
+            old_info["sub_src"] = fallback_info.get("sub_src") or "平台字幕"
+            old_info["lan"] = fallback_info.get("lan") or ""
+            log("[增量更新] 补全平台/转录字幕：%s（%d 字）" % (old_info["sub_src"], len(old_info["transcript"])))
+            return True
+
+    kind = old_info.get("kind") or ""
+    media_kind = old_info.get("media_kind") or ("images" if kind == "douyin_images" else "video")
+    if media_kind == "images":
+        return False
+    dur = float(old_info.get("duration") or 0.0)
+
+    if kind == "local" and fallback_info is None:
+        loc_src = old_info.get("url") or process_src
+        text, sub_label, lan, segs = load_local_subtitles(loc_src, log_fn=log)
+        if text:
+            old_info["transcript"] = text
+            old_info["segments"] = segs
+            old_info["sub_src"] = sub_label
+            old_info["lan"] = lan
+            return True
+
+    if kind == "url" and fallback_info is None:
+        has_remote_tracks = bool(isinstance(url_meta, dict) and (url_meta.get("subtitles") or url_meta.get("automatic_captions")))
+        if has_remote_tracks or enable_whisper:
+            tmp_up = Path(tempfile.mkdtemp(prefix="vd_up_"))
+            try:
+                if has_remote_tracks:
+                    try:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(process_src, tmp_up / "subs", url_meta=url_meta)
+                    except TypeError:
+                        text, sub_label, lan, segs = fetch_ytdlp_subtitles(process_src, tmp_up / "subs")
+                    if (text or "").strip():
+                        old_info["transcript"] = text
+                        old_info["segments"] = segs
+                        old_info["sub_src"] = sub_label
+                        old_info["lan"] = lan
+                        if isinstance(url_meta, dict):
+                            if (not old_info.get("chapters")) and url_meta.get("chapters"):
+                                old_info["chapters"] = list(url_meta["chapters"])
+                            elif (not old_info.get("chapters")) and url_meta.get("description"):
+                                old_info["chapters"] = bc.extract_text_timeline(
+                                    url_meta["description"], duration=dur, source="description"
+                                )
+                        log("[增量更新] 补全平台字幕：%s（%d 字）" % (sub_label, len(text)))
+                        return True
+                if enable_whisper:
+                    bc.require_ffmpeg(need_ffprobe=True)
+                    src_u = old_info.get("url") or process_src
+                    if hasattr(vsf, "is_direct_media_url") and vsf.is_direct_media_url(src_u):
+                        dl_ext = Path(urllib.parse.urlparse(src_u).path).suffix.lstrip(".") or ("mp3" if media_kind == "audio" else "mp4")
+                        local_vid = vsf.ytdlp_download_probe(src_u, tmp_up / f"media.{dl_ext}")
+                    else:
+                        local_vid = vsf.fetch_url(src_u, tmp_up, "high")
+                    got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                        str(local_vid), duration=dur, model_size=whisper_model, language=whisper_lang, log_fn=log
+                    )
+                    if got:
+                        old_info["transcript"] = got
+                        old_info["segments"] = w_segs
+                        old_info["sub_src"] = "Whisper"
+                        old_info["lan"] = w_lan
+                        log("[增量更新] 补全 Whisper 转录：%d 字" % len(got))
+                        return True
+                    log("[字幕] Whisper 未成功: %s" % err)
+            finally:
+                shutil.rmtree(tmp_up, ignore_errors=True)
+        return False
+
+    if not enable_whisper:
+        return False
+
+    bc.require_ffmpeg(need_ffprobe=True)
+    if kind == "bilibili":
+        bvid = old_info.get("bvid")
+        cid = old_info.get("cid")
+        if bvid and cid:
+            got, w_segs, w_lan, err = bc.whisper_transcribe(
+                bvid, cid, duration=dur, cookie=cookie, model_size=whisper_model, language=whisper_lang, log_fn=log
+            )
+            if got:
+                old_info["transcript"] = got
+                old_info["segments"] = w_segs
+                old_info["sub_src"] = "Whisper"
+                old_info["lan"] = w_lan
+                return True
+            log("[字幕] Whisper 未成功: %s" % err)
+    elif kind == "local":
+        loc_src = old_info.get("url") or process_src
+        got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+            loc_src, duration=dur, model_size=whisper_model, language=whisper_lang, log_fn=log
+        )
+        if got:
+            old_info["transcript"] = got
+            old_info["segments"] = w_segs
+            old_info["sub_src"] = "Whisper"
+            old_info["lan"] = w_lan
+            return True
+        log("[字幕] Whisper 未成功: %s" % err)
+    elif kind == "douyin":
+        tmp_dy = Path(tempfile.mkdtemp(prefix="vd_dy_up_"))
+        try:
+            dy_item = douyin_item[1] if (isinstance(douyin_item, tuple) and len(douyin_item) == 2) else None
+            if not isinstance(dy_item, dict):
+                _, dy_item = dc.fetch_douyin_item(old_info.get("url") or process_src)
+            parsed = dc.parse_douyin_item(old_info.get("aweme_id") or dc.resolve_aweme_id(process_src), dy_item)
+            streams = dc.probe_douyin_streams(parsed)
+            probe_mp4 = vsf.douyin_download_probe(streams.get("low_urls") or streams["low_url"], tmp_dy / "probe.mp4")
+            got, w_segs, w_lan, err = bc.whisper_transcribe_file(
+                str(probe_mp4), duration=dur, model_size=whisper_model, language=whisper_lang, log_fn=log
+            )
+            if got:
+                old_info["transcript"] = got
+                old_info["segments"] = w_segs
+                old_info["sub_src"] = "Whisper"
+                old_info["lan"] = w_lan
+                return True
+            log("[字幕] Whisper 未成功: %s" % err)
+        except Exception as e:
+            log("[字幕] Whisper 转录准备失败: %s" % str(e)[:120])
+        finally:
+            shutil.rmtree(tmp_dy, ignore_errors=True)
+    return False
 
 
 def _handle_cached_archive(
@@ -1359,8 +1679,18 @@ def _handle_cached_archive(
     no_frames: bool = False,
     anonymous_bili: bool = False,
     as_json: bool = False,
+    enable_whisper: bool = False,
+    whisper_model: str = "base",
+    whisper_lang: str = None,
+    max_frames=None,
+    no_snap: bool = False,
+    subtitle_strip: str = "auto",
+    no_subtitle_strip: bool = False,
+    douyin_item=None,
+    url_meta=None,
+    cookie: str = "",
 ):
-    """Skip cached archive normally, or selectively grab+refresh when a new ?t= focus frame is missing."""
+    """Handle cached archive: minimal incremental upgrade for missing frames/subtitles or ?t= focus update."""
     meta_path = probe_dir / "meta.json"
     old_meta = {}
     old_info = dict(fallback_info or {})
@@ -1382,109 +1712,187 @@ def _handle_cached_archive(
         except (TypeError, ValueError):
             valid_focus = None
 
-    can_grab_focus = bool(
-        valid_focus is not None
-        and (not no_frames)
-        and old_info.get("media_kind") not in ("images", "audio")
+    upgraded = []
+    sub_upgraded = _upgrade_cached_subtitles(
+        old_info,
+        process_src,
+        fallback_info=fallback_info,
+        enable_whisper=enable_whisper,
+        whisper_model=whisper_model,
+        whisper_lang=whisper_lang,
+        douyin_item=douyin_item,
+        url_meta=url_meta,
+        cookie=cookie,
     )
-    if can_grab_focus:
-        existing = vsf._collect_existing_frames(probe_dir, old_meta)
-        nearest = min(existing, key=lambda item: abs(item[0] - valid_focus)) if existing else None
-        if nearest is not None and abs(nearest[0] - valid_focus) <= 1.0:
-            log("[跳过] 已有档案（已含 %.1fs 附近帧）：%s" % (valid_focus, probe_dir))
-            if as_json:
-                _emit_skip_json(
-                    probe_dir, folder_name, fallback_info=old_info,
-                    anonymous_bili=anonymous_bili, focus_time=valid_focus, focus_frame=nearest[1],
-                )
-            return
+    if sub_upgraded:
+        upgraded.append("subtitles")
 
-        log("[焦点更新] 已有档案缺少 %.1fs 附近帧，按需补抽 1 帧并刷新索引..." % valid_focus)
+    existing = vsf._collect_existing_frames(probe_dir, old_meta)
+    old_media_kind = old_info.get("media_kind") or ("images" if old_info.get("kind") == "douyin_images" else "video")
+    need_frames_upgrade = bool(len(existing) == 0 and old_media_kind not in ("images", "audio") and not no_frames)
+
+    raw_frames = list(old_meta.get("frames") or [])
+    rep_list = bc.normalize_frames(raw_frames, representative_only=True)
+    non_rep = [item for item in raw_frames if isinstance(item, dict) and not item.get("representative", True)]
+    old_points = sorted(set(round(float(p), 3) for p in (old_meta.get("points") or [])))
+    sheets = list(old_meta.get("contact_sheets") or old_info.get("contact_sheets") or [])
+    sheet_meta = dict(old_meta.get("sheet_layout") or old_info.get("sheet_layout") or {})
+    sub_strips = list(old_meta.get("subtitle_strips") or old_info.get("subtitle_strips") or [])
+    hard_sub_det = old_meta.get("hard_sub_detection")
+    if hard_sub_det is None:
+        hard_sub_det = old_info.get("hard_sub_detection")
+
+    did_full_frames = False
+    focus_frame = None
+    focus_updated = False
+    if need_frames_upgrade:
+        log("[增量更新] 已有档案缺少画面帧，补抽关键帧与联系表...")
         try:
-            grabbed = vsf.grab_at(
+            bc.require_ffmpeg(need_ffprobe=True)
+            if valid_focus is not None:
+                old_info["focus_time"] = valid_focus
+            must_anchors, extra_cues, eff_strip = _prepare_frame_hints(
+                old_info, subtitle_strip, no_subtitle_strip
+            )
+            got = vsf.process(
                 process_src,
                 probe_dir.parent,
-                [valid_focus],
+                max_frames=max_frames,
+                default_max_frames=40,
+                min_gap=None,
+                pct=90.0,
+                sample_fps=None,
+                dry=False,
+                gap=0.5,
+                force=False,
+                snap_stable=not no_snap,
                 name_override=folder_name,
                 bili_view=bili_view,
-                make_sheet="off",
+                douyin_item=douyin_item,
+                url_meta=url_meta,
+                must_include=must_anchors,
+                subtitle_strip=eff_strip,
+                subtitle_segments=old_info.get("segments") or [],
+                extra_cue_times=extra_cues or None,
+                focus_time=valid_focus if valid_focus is not None else old_info.get("focus_time"),
             )
-            g_frames = grabbed.get("frames") or []
-            if g_frames:
-                new_t = round(float(g_frames[0]["t"]), 3)
-                new_file = str(g_frames[0]["file"])
-                raw_frames = list(old_meta.get("frames") or [])
-                rep_map = {}
-                non_rep = []
-                for item in raw_frames:
-                    if isinstance(item, dict):
-                        fp = str(item.get("file") or "")
-                        if not fp:
-                            continue
-                        if item.get("representative", True):
-                            rep_map[round(float(item.get("t") or 0.0), 2)] = {"t": float(item.get("t") or 0.0), "file": fp, "representative": True}
-                        else:
-                            non_rep.append(item)
-                rep_map[round(new_t, 2)] = {"t": new_t, "file": new_file, "representative": True}
-                rep_list = [rep_map[k] for k in sorted(rep_map.keys())]
-                rep_pairs = [(r["t"], r["file"]) for r in rep_list if Path(r["file"]).is_file()]
-                sheets, sheet_meta = vsf.build_contact_sheets(rep_pairs, probe_dir / "sheets")
-                old_points = sorted(set([round(float(p), 3) for p in (old_meta.get("points") or [])] + [new_t]))
-                old_info["focus_time"] = valid_focus
-                old_info["contact_sheets"] = sheets
-                old_info["sheet_layout"] = sheet_meta
-
-                md_path = probe_dir / "index.md"
-                bc.atomic_write(md_path, render_md(old_info, rep_list, old_points))
-                new_meta = dict(old_meta)
-                new_meta["info"] = old_info
-                new_meta["points"] = old_points
-                new_meta["frames"] = rep_list + non_rep
-                new_meta["contact_sheets"] = sheets
-                new_meta["sheet_layout"] = sheet_meta
-                bc.atomic_write(meta_path, json.dumps(new_meta, ensure_ascii=False, indent=2))
-                if as_json:
-                    _emit_json({
-                        "ok": True,
-                        "name": folder_name,
-                        "out_dir": str(probe_dir),
-                        "index_md": str(md_path),
-                        "meta_json": str(meta_path),
-                        "contact_sheets": sheets,
-                        "sheet_layout": sheet_meta,
-                        "subtitle_strips": new_meta.get("subtitle_strips") or old_info.get("subtitle_strips") or [],
-                        "frame_count": len(rep_list),
-                        "subtitle_source": old_info.get("sub_src") or "",
-                        "subtitle_chars": len(old_info.get("transcript") or ""),
-                        "video_kind": old_info.get("video_kind"),
-                        "media_kind": old_info.get("media_kind") or "video",
-                        "duration": old_info.get("duration"),
-                        "total_pages": int(old_info.get("total_pages") or 1),
-                        "pages": old_info.get("pages") or [],
-                        "is_long_video": bool(old_info.get("sections")),
-                        "sections_count": len(old_info.get("sections") or []),
-                        "sections": _compact_sections(old_info.get("sections") or []),
-                        "chapters_count": len(old_info.get("chapters") or []),
-                        "comment_timeline_count": len(old_info.get("comment_timeline") or []),
-                        "danmaku_peaks_count": len(old_info.get("danmaku_peaks") or []),
-                        "focus_time": valid_focus,
-                        "focus_frame": new_file,
-                        "focus_updated": True,
-                        "comments_count": len(old_info.get("comments") or []),
-                        "has_official_summary": bool(old_info.get("official_summary")),
-                        "anonymous_bili": bool(anonymous_bili),
-                        "skipped": False,
-                    })
-                return
+            got_all = list(got.get("frames") or [])
+            rep_list = bc.normalize_frames(got_all, representative_only=True)
+            non_rep = [item for item in got_all if isinstance(item, dict) and not item.get("representative", True)]
+            old_points = sorted(set(round(float(p), 3) for p in (got.get("points") or [])))
+            sheets = list(got.get("contact_sheets") or [])
+            sheet_meta = dict(got.get("sheet_layout") or {})
+            sub_strips = list(got.get("subtitle_strips") or [])
+            hard_sub_det = got.get("hard_sub_detection")
+            old_info["contact_sheets"] = sheets
+            old_info["sheet_layout"] = sheet_meta
+            old_info["subtitle_strips"] = sub_strips
+            old_info["hard_sub_detection"] = hard_sub_det
+            old_info["video_kind"] = got.get("video_kind") or old_info.get("video_kind")
+            if valid_focus is not None and rep_list:
+                nearest_f = min(rep_list, key=lambda r: abs(float(r["t"]) - valid_focus))
+                focus_frame = nearest_f.get("file")
+            did_full_frames = True
+            upgraded.append("frames")
         except Exception as e:
-            log("[焦点更新] 补抽失败，保留原档案: %s" % str(e)[:120])
+            log("[增量更新] 补抽画面帧失败，保留原档案: %s" % str(e)[:120])
+
+    can_grab_focus = bool(
+        (not did_full_frames)
+        and valid_focus is not None
+        and (not no_frames)
+        and old_media_kind not in ("images", "audio")
+    )
+    if can_grab_focus:
+        nearest = min(existing, key=lambda item: abs(item[0] - valid_focus)) if existing else None
+        if nearest is not None and abs(nearest[0] - valid_focus) <= 1.0:
+            focus_frame = nearest[1]
+            if not upgraded:
+                log("[跳过] 已有档案（已含 %.1fs 附近帧）：%s" % (valid_focus, probe_dir))
+                if as_json:
+                    _emit_skip_json(
+                        probe_dir, folder_name, fallback_info=old_info,
+                        anonymous_bili=anonymous_bili, focus_time=valid_focus, focus_frame=focus_frame,
+                    )
+                return
+        else:
+            log("[焦点更新] 已有档案缺少 %.1fs 附近帧，按需补抽 1 帧并刷新索引..." % valid_focus)
+            try:
+                grabbed = vsf.grab_at(
+                    process_src,
+                    probe_dir.parent,
+                    [valid_focus],
+                    name_override=folder_name,
+                    bili_view=bili_view,
+                    make_sheet="off",
+                )
+                g_frames = grabbed.get("frames") or []
+                if g_frames:
+                    new_t = round(float(g_frames[0]["t"]), 3)
+                    new_file = str(g_frames[0]["file"])
+                    rep_map = {}
+                    non_rep_focus = []
+                    for item in (rep_list + non_rep):
+                        if isinstance(item, dict):
+                            fp = str(item.get("file") or "")
+                            if not fp:
+                                continue
+                            if item.get("representative", True):
+                                rep_map[round(float(item.get("t") or 0.0), 2)] = {"t": float(item.get("t") or 0.0), "file": fp, "representative": True}
+                            else:
+                                non_rep_focus.append(item)
+                    rep_map[round(new_t, 2)] = {"t": new_t, "file": new_file, "representative": True}
+                    rep_list = [rep_map[k] for k in sorted(rep_map.keys())]
+                    non_rep = non_rep_focus
+                    rep_pairs = [(r["t"], r["file"]) for r in rep_list if Path(r["file"]).is_file()]
+                    sheets, sheet_meta = vsf.build_contact_sheets(rep_pairs, probe_dir / "sheets")
+                    old_points = sorted(set(old_points + [new_t]))
+                    old_info["focus_time"] = valid_focus
+                    old_info["contact_sheets"] = sheets
+                    old_info["sheet_layout"] = sheet_meta
+                    focus_frame = new_file
+                    focus_updated = True
+            except Exception as e:
+                log("[焦点更新] 补抽失败，保留原档案: %s" % str(e)[:120])
+
+    if upgraded or focus_updated:
+        md_path = probe_dir / "index.md"
+        bc.atomic_write(md_path, render_md(old_info, rep_list, old_points))
+        new_meta = dict(old_meta)
+        new_meta["info"] = old_info
+        new_meta["points"] = old_points
+        new_meta["frames"] = rep_list + non_rep
+        new_meta["contact_sheets"] = sheets
+        new_meta["sheet_layout"] = sheet_meta
+        new_meta["subtitle_strips"] = sub_strips
+        new_meta["hard_sub_detection"] = hard_sub_det
+        bc.atomic_write(meta_path, json.dumps(new_meta, ensure_ascii=False, indent=2))
+        if as_json:
+            _emit_json(_build_digest_json(
+                probe_dir,
+                folder_name,
+                old_info,
+                rep_list,
+                sheets,
+                sheet_meta,
+                sub_strips,
+                meta_path=meta_path,
+                hard_sub_det=hard_sub_det,
+                anonymous_bili=anonymous_bili,
+                focus_time=valid_focus,
+                focus_frame=focus_frame,
+                focus_updated=focus_updated,
+                cache_upgraded=upgraded,
+                skipped=False,
+            ))
+        return
 
     log("[跳过] 已有档案：%s" % probe_dir)
     log("        要重跑加 --force")
     if as_json:
         _emit_skip_json(
             probe_dir, folder_name, fallback_info=old_info,
-            anonymous_bili=anonymous_bili, focus_time=valid_focus,
+            anonymous_bili=anonymous_bili, focus_time=valid_focus, focus_frame=focus_frame,
         )
 
 
@@ -1500,6 +1908,7 @@ def _emit_skip_json(
     info = dict(fallback_info or {})
     frames, sheets, layout = [], [], {}
     sub_strips = []
+    hard_sub_det = info.get("hard_sub_detection")
     if meta_path.exists():
         try:
             j = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -1509,38 +1918,25 @@ def _emit_skip_json(
             sheets = j.get("contact_sheets") or info.get("contact_sheets") or []
             layout = j.get("sheet_layout") or info.get("sheet_layout") or {}
             sub_strips = j.get("subtitle_strips") or info.get("subtitle_strips") or []
+            if j.get("hard_sub_detection") is not None:
+                hard_sub_det = j.get("hard_sub_detection")
         except Exception:
             pass
-    _emit_json({
-        "ok": True,
-        "name": folder_name,
-        "out_dir": str(out_dir),
-        "index_md": str(out_dir / "index.md"),
-        "meta_json": str(meta_path) if meta_path.exists() else None,
-        "contact_sheets": sheets,
-        "sheet_layout": layout,
-        "subtitle_strips": sub_strips,
-        "frame_count": len(frames),
-        "subtitle_source": info.get("sub_src") or "",
-        "subtitle_chars": len(info.get("transcript") or ""),
-        "video_kind": info.get("video_kind"),
-        "media_kind": info.get("media_kind") or "video",
-        "duration": info.get("duration"),
-        "total_pages": int(info.get("total_pages") or 1),
-        "pages": info.get("pages") or [],
-        "is_long_video": bool(info.get("sections")),
-        "sections_count": len(info.get("sections") or []),
-        "sections": _compact_sections(info.get("sections") or []),
-        "chapters_count": len(info.get("chapters") or []),
-        "comment_timeline_count": len(info.get("comment_timeline") or []),
-        "danmaku_peaks_count": len(info.get("danmaku_peaks") or []),
-        "focus_time": focus_time if focus_time is not None else info.get("focus_time"),
-        "focus_frame": focus_frame,
-        "comments_count": len(info.get("comments") or []),
-        "has_official_summary": bool(info.get("official_summary")),
-        "anonymous_bili": bool(anonymous_bili),
-        "skipped": True,
-    })
+    _emit_json(_build_digest_json(
+        out_dir,
+        folder_name,
+        info,
+        frames,
+        sheets,
+        layout,
+        sub_strips,
+        meta_path=meta_path,
+        hard_sub_det=hard_sub_det,
+        anonymous_bili=anonymous_bili,
+        focus_time=focus_time,
+        focus_frame=focus_frame,
+        skipped=True,
+    ))
 
 
 if __name__ == "__main__":

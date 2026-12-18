@@ -64,14 +64,31 @@ def dedupe_frames(
     window=6,
     log_fn=None,
     local_block_threshold=12.0,
+    protected_times=None,
+    protected_tol=1.0,
 ):
     """
     Mark representative frames using a sliding window of recent kept signatures
-    (suppresses A -> B -> A talking-head repetition while protecting local 4x4 slide/UI edits;
-    never deletes files on disk). Returns (kept_frames, skipped_frames).
+    (suppresses A -> B -> A talking-head repetition while protecting local 4x4 slide/UI edits
+    and optional pinned/anchor timestamps; never deletes files on disk).
+    Returns (kept_frames, skipped_frames).
     """
     if len(frames) < 2:
         return list(frames), []
+
+    prot = []
+    for pt in (protected_times or []):
+        try:
+            prot.append(float(pt))
+        except (TypeError, ValueError):
+            continue
+    tol = max(0.0, float(protected_tol or 0.0))
+
+    def _is_protected(ts_val) -> bool:
+        if not prot:
+            return False
+        tv = float(ts_val)
+        return any(abs(tv - p) <= tol for p in prot)
 
     kept, skipped = [], []
     recent_sigs = []
@@ -79,8 +96,9 @@ def dedupe_frames(
 
     for t, path in frames:
         sig = _frame_signature(path)
+        is_prot = _is_protected(t)
         dup = False
-        if sig is not None and recent_sigs:
+        if (not is_prot) and sig is not None and recent_sigs:
             dup = any(
                 (g_diff < threshold and b_diff < local_block_threshold)
                 for g_diff, b_diff in (
@@ -105,11 +123,30 @@ def dedupe_frames(
 
     if max_keep and max_keep > 1 and len(kept) > max_keep:
         n = len(kept)
-        idx = sorted(set(round(i * (n - 1) / (max_keep - 1)) for i in range(max_keep)))
+        prot_idx = [i for i, (t_k, _) in enumerate(kept) if _is_protected(t_k)]
+        if prot_idx:
+            if len(prot_idx) >= max_keep:
+                np_len = len(prot_idx)
+                pick_pos = sorted(set(round(i * (np_len - 1) / (max_keep - 1)) for i in range(max_keep)))
+                idx_set = {prot_idx[p] for p in pick_pos}
+            else:
+                idx_set = set(prot_idx)
+                rest = [i for i in range(n) if i not in idx_set]
+                need = max_keep - len(idx_set)
+                nr = len(rest)
+                if nr <= need:
+                    idx_set.update(rest)
+                elif need == 1:
+                    idx_set.add(rest[nr // 2])
+                else:
+                    pick_r = sorted(set(round(i * (nr - 1) / (need - 1)) for i in range(need)))
+                    idx_set.update(rest[p] for p in pick_r)
+        else:
+            idx_set = set(round(i * (n - 1) / (max_keep - 1)) for i in range(max_keep))
         for i, item in enumerate(kept):
-            if i not in idx:
+            if i not in idx_set:
                 skipped.append(item)
-        kept = [kept[i] for i in idx]
+        kept = [kept[i] for i in sorted(idx_set)]
 
     if skipped and log_fn:
         log_fn("      代表帧：%d → %d（其余 %d 张保留在磁盘，未删）"
