@@ -2,6 +2,13 @@
 
 All notable changes to `video-digest` are documented in this file.
 
+## [v1.6.2] - 2026-12-20
+
+### Fixed
+- **裸 BV 号识别**：`bili_common.is_bili()` 识别 `BVxxxxxxxxxx` 及带查询参数（如 `?p=2`）的裸 BV 输入（排除本地同名文件），避免落入本地文件分支并污染缓存；`--list-pages` 同步支持裸 BV 号。
+- **本地路径前置校验**：`video_digest.py` 在缓存检查前与 `gather_local()` 开头校验路径存在且非目录，缺失文件抛出 `FileNotFoundError`，目录抛出 `IsADirectoryError`，不再生成 0 秒空档案。
+- **`--at` 档案目录兼容与空帧报错**：`video_scene_frames.py` 的 `grab_at()` 支持传入含 `meta.json` 的已归档目录（读取原始来源并直接复用该目录输出），拒绝普通目录，且未抽取到任何帧时显式报错。
+
 ## [v1.6.1] - 2026-12-20
 
 ### Added & Improved
