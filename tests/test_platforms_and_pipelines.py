@@ -1589,6 +1589,117 @@ class TestV130Features(VideoDigestTestBase):
             for k in ("VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER", "VIDEO_DIGEST_YTDLP_COOKIES", "VIDEO_DIGEST_PROXY"):
                 os.environ.pop(k, None)
 
+    def test_56_subtitle_mismatch_and_ai_density_guards(self):
+        # 56a. Duration overflow must reject even when cid is present in subtitle URL
+        bad_segs = [(0.0, 10.0, "开头内容"), (410.0, 421.0, "无关手机评测字幕")]
+        ok, code, reason = bc.validate_subtitle_segments(bad_segs, duration=137.0, is_ai=True)
+        self.assertFalse(ok)
+        self.assertEqual(code, "bili_subtitle_mismatch")
+        self.assertIn("421s", reason)
+
+        # 56b. Extreme AI speech density must reject
+        dense_text = "测试" * 300  # 600 CJK chars in 30s = 20 units/s
+        ok_d, code_d, _ = bc.validate_subtitle_segments([(0.0, 29.0, dense_text)], duration=30.0, is_ai=True)
+        self.assertFalse(ok_d)
+        self.assertEqual(code_d, "bili_subtitle_anomaly")
+
+        # 56c. Normal subtitle with slight tail drift passes
+        good_segs = [(0.0, 5.0, "大家好"), (125.0, 145.0, "总结一下")]
+        ok_g, _, _ = bc.validate_subtitle_segments(good_segs, duration=137.0, is_ai=True)
+        self.assertTrue(ok_g)
+
+        # 56d. End-to-end get_subtitles_full drops mismatched ai-zh even when cid_in_url is True and records warning
+        warns = []
+        wbi_resp = {
+            "code": 0,
+            "data": {
+                "subtitle": {
+                    "subtitles": [
+                        {"lan": "ai-zh", "subtitle_url": "//aisubtitle.hdslb.com/bfs/ai_subtitle/prod/123456_777.json"}
+                    ]
+                }
+            },
+        }
+        with mock.patch("bili_common.wbi_api", return_value=wbi_resp), \
+             mock.patch("bili_common.fetch_subtitle_segments", return_value=bad_segs), \
+             mock.patch("bili_common.jitter"):
+            text, label, lan, segs = bc.get_subtitles_full(
+                "BV1mis000001", 777, 1, cookie="SESSDATA=ok", duration=137.0, warnings_out=warns
+            )
+        self.assertEqual((text, label, lan, segs), ("", "无字幕", "", []))
+        norm_w = bc.normalize_warnings(warns)
+        self.assertTrue(any(w["code"] == "bili_subtitle_mismatch" for w in norm_w))
+
+        # 56e. render_md surfaces mismatch warning near subtitle section
+        info = {
+            "kind": "bilibili",
+            "bvid": "BV1mis000001",
+            "page": 1,
+            "title": "串台测试",
+            "author": "UP",
+            "duration": 137.0,
+            "sub_src": "无字幕",
+            "lan": "",
+            "transcript": "",
+            "segments": [],
+            "url": "https://www.bilibili.com/video/BV1mis000001",
+            "warnings": norm_w,
+        }
+        md_txt = vd.render_md(info, [], [])
+        self.assertIn("疑似串台已丢弃", md_txt)
+
+    def test_57_json_schema_version_and_jump_links(self):
+        # 59a. bili_jump strips existing t= param before appending new timestamp
+        self.assertEqual(
+            bc.bili_jump("https://www.bilibili.com/video/BV1xx?p=2&t=30", 95, page=2),
+            "https://www.bilibili.com/video/BV1xx?p=2&t=95",
+        )
+        self.assertEqual(
+            bc.bili_jump("https://www.youtube.com/watch?v=abc123&t=12s", 90),
+            "https://www.youtube.com/watch?v=abc123&t=90s",
+        )
+
+        # 59b. render_md renders clickable jump links for focus_time & official AI summary timestamps
+        info = {
+            "kind": "bilibili",
+            "bvid": "BV1jmp000001",
+            "page": 1,
+            "title": "跳转测试",
+            "author": "UP",
+            "duration": 300.0,
+            "focus_time": 42.0,
+            "sub_src": "CC字幕",
+            "lan": "zh-CN",
+            "transcript": "hello world",
+            "segments": [(0.0, 5.0, "hello world")],
+            "url": "https://www.bilibili.com/video/BV1jmp000001",
+            "official_summary": {
+                "summary": "摘要",
+                "outline": [{"title": "第一部分", "timestamp": 60, "points": [{"timestamp": 75, "content": "要点A"}]}],
+            },
+        }
+        md_txt = vd.render_md(info, [], [])
+        self.assertIn("[00:42](https://www.bilibili.com/video/BV1jmp000001?t=42)", md_txt)
+        self.assertIn("[01:00](https://www.bilibili.com/video/BV1jmp000001?t=60)", md_txt)
+        self.assertIn("[01:15](https://www.bilibili.com/video/BV1jmp000001?t=75)", md_txt)
+
+        # 59c. --doctor --json and error --json always carry schema_version == "1.0"
+        buf_doc = io.StringIO()
+        with mock.patch.object(sys, "argv", ["video_digest.py", "--doctor", "--json"]), \
+             contextlib.redirect_stdout(buf_doc), contextlib.redirect_stderr(io.StringIO()):
+            rc = vd.main()
+        self.assertEqual(rc, 0)
+        doc_obj = json.loads(buf_doc.getvalue().strip())
+        self.assertEqual(doc_obj["schema_version"], bc.JSON_SCHEMA_VERSION)
+
+        buf_err = io.StringIO()
+        with mock.patch.object(sys, "argv", ["video_digest.py", "--json"]), \
+             contextlib.redirect_stdout(buf_err), contextlib.redirect_stderr(io.StringIO()):
+            rc_err = vd.main()
+        self.assertEqual(rc_err, 1)
+        err_obj = json.loads(buf_err.getvalue().strip())
+        self.assertEqual(err_obj["schema_version"], bc.JSON_SCHEMA_VERSION)
+
 
 if __name__ == "__main__":
     unittest.main()

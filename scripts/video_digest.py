@@ -70,9 +70,17 @@ def gather_bili(
     desc = (view.get("desc") or "").strip()
 
     player_cache = {}
+    bili_warnings = []
     try:
         text, src_label, lan, segs = bc.get_subtitles_full(
-            bvid, cid, aid, cookie, warn_fn=log, duration=duration, player_v2_out=player_cache
+            bvid,
+            cid,
+            aid,
+            cookie,
+            warn_fn=log,
+            duration=duration,
+            player_v2_out=player_cache,
+            warnings_out=bili_warnings,
         )
     except TypeError:
         text, src_label, lan, segs = bc.get_subtitles_full(
@@ -156,6 +164,7 @@ def gather_bili(
         "danmaku_peaks": danmaku_peaks,
         "official_summary": official_summary,
         "comments": comments,
+        "warnings": bc.normalize_warnings(bili_warnings),
     }
     return info, view
 
@@ -556,8 +565,12 @@ def render_md(info, frames, points):
     else:
         lines.append("- 时长：%d分%d秒" % (dur // 60, dur % 60))
     focus_t = info.get("focus_time")
+    page = info.get("page") or 1
     if focus_t is not None and float(focus_t) > 0:
-        lines.append("- 链接焦点时间：`%s`（%.1fs，已确保该时刻附近入帧）" % (bc.format_ts_label(float(focus_t)), float(focus_t)))
+        f_lbl = bc.format_ts_label(float(focus_t))
+        f_jump = bc.bili_jump(info.get("url", ""), float(focus_t), page=page)
+        f_ref = "[%s](%s)" % (f_lbl, f_jump) if f_jump else "`%s`" % f_lbl
+        lines.append("- 链接焦点时间：%s（%.1fs，已确保该时刻附近入帧）" % (f_ref, float(focus_t)))
     col = info.get("collection")
     if isinstance(col, dict) and col.get("title"):
         lines.append("- 所属合集：《%s》（共 %d 集，可用 `--list-pages` 查看）" % (col["title"], int(col.get("total") or len(col.get("episodes") or []))))
@@ -666,11 +679,15 @@ def render_md(info, frames, points):
         for sec in (official_summary.get("outline") or []):
             t_sec = float(sec.get("timestamp") or 0)
             ts_sec = bc.format_ts_label(t_sec)
-            lines.append("- **%s** (`%s`)" % (sec.get("title") or "要点", ts_sec))
+            sec_jump = bc.bili_jump(info.get("url", ""), t_sec, page=page)
+            sec_ref = "[%s](%s)" % (ts_sec, sec_jump) if sec_jump else "`%s`" % ts_sec
+            lines.append("- **%s** (%s)" % (sec.get("title") or "要点", sec_ref))
             for pt in (sec.get("points") or []):
                 t_pt = float(pt.get("timestamp") or 0)
                 ts_pt = bc.format_ts_label(t_pt)
-                lines.append("  - `%s` %s" % (ts_pt, pt.get("content") or ""))
+                pt_jump = bc.bili_jump(info.get("url", ""), t_pt, page=page)
+                pt_ref = "[%s](%s)" % (ts_pt, pt_jump) if pt_jump else "`%s`" % ts_pt
+                lines.append("  - %s %s" % (pt_ref, pt.get("content") or ""))
         if official_summary.get("outline"):
             lines.append("")
 
@@ -696,6 +713,10 @@ def render_md(info, frames, points):
             '> 提示：本段为平台 AI 自动转写字幕，专有名词、英文、数字与公式易误识；发现可疑词可用 `python scripts/video_scene_frames.py "<档案目录>" --find "<词1,词2>" --crop bottom --json` 定点取高清帧与底部字幕放大图核对。',
             "",
         ]
+    elif not transcript_str.strip():
+        for w in bc.normalize_warnings(info.get("warnings")):
+            if w["code"] in ("bili_subtitle_mismatch", "bili_subtitle_anomaly", "bili_risk_controlled"):
+                sub_header += [f"> ⚠ 提示：{w['message']}", ""]
 
     header_lines_above = sum(s.count("\n") + 1 for s in lines)
     is_long = (not is_images) and (not is_audio) and bc.should_render_long_nav(
@@ -834,6 +855,7 @@ def _build_digest_json(
     m_path = meta_path if meta_path is not None else (probe_dir / "meta.json")
     payload = {
         "ok": True,
+        "schema_version": bc.JSON_SCHEMA_VERSION,
         "name": folder_name,
         "out_dir": str(probe_dir),
         "index_md": str(probe_dir / "index.md"),
@@ -847,6 +869,7 @@ def _build_digest_json(
         "subtitle_chars": len(info.get("transcript") or ""),
         "video_kind": info.get("video_kind"),
         "media_kind": info.get("media_kind") or "video",
+        "scout_mode": info.get("scout_mode"),
         "duration": info.get("duration"),
         "total_pages": int(info.get("total_pages") or 1),
         "pages": info.get("pages") or [],
@@ -861,6 +884,7 @@ def _build_digest_json(
         "comments_count": len(info.get("comments") or []),
         "has_official_summary": bool(info.get("official_summary")),
         "anonymous_bili": bool(anonymous_bili),
+        "warnings": bc.normalize_warnings(info.get("warnings")),
         "skipped": bool(skipped),
     }
     if focus_updated:
@@ -871,7 +895,9 @@ def _build_digest_json(
 
 
 def _emit_json(payload: dict):
-    print(json.dumps(payload, ensure_ascii=False))
+    out = dict(payload) if isinstance(payload, dict) else {"ok": False, "error": str(payload)}
+    out.setdefault("schema_version", bc.JSON_SCHEMA_VERSION)
+    print(json.dumps(out, ensure_ascii=False))
 
 
 def run_doctor() -> dict:
@@ -1402,6 +1428,7 @@ def main():
 
         frames, points = [], []
         out = probe_dir
+        all_warnings = list(info.get("warnings") or [])
         if info.get("media_kind") == "audio":
             log("[抽帧] 检测到纯音频输入，自动跳过抽帧")
         elif not a.no_frames:
@@ -1440,9 +1467,21 @@ def main():
                 info["subtitle_strips"] = got.get("subtitle_strips") or []
                 info["hard_sub_detection"] = got.get("hard_sub_detection")
                 info["video_kind"] = got.get("video_kind")
+                info["scout_mode"] = got.get("scout_mode")
+                all_warnings.extend(got.get("warnings") or [])
                 out = out_root / got["name"]
             except Exception as e:
                 log("[抽帧] 失败（不影响字幕档案）: %s" % e)
+                all_warnings.append({
+                    "code": "frames_failed",
+                    "message": "抽帧失败（已保留元数据与字幕档案）: %s" % str(e)[:120],
+                })
+        if is_anonymous_bili and not (info.get("transcript") or "").strip():
+            all_warnings.append({
+                "code": "anonymous_bili_no_subtitles",
+                "message": "当前匿名访问 B 站未获取到字幕；如需 AI 字幕与稳定 1080p，可运行 bili_login.py 扫码登录",
+            })
+        info["warnings"] = bc.normalize_warnings(all_warnings)
 
         out.mkdir(parents=True, exist_ok=True)
         md = out / "index.md"
@@ -1459,6 +1498,8 @@ def main():
                     "sheet_layout": info.get("sheet_layout") or {},
                     "subtitle_strips": info.get("subtitle_strips") or [],
                     "hard_sub_detection": info.get("hard_sub_detection"),
+                    "scout_mode": info.get("scout_mode"),
+                    "warnings": info.get("warnings") or [],
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -1789,6 +1830,9 @@ def _handle_cached_archive(
             old_info["subtitle_strips"] = sub_strips
             old_info["hard_sub_detection"] = hard_sub_det
             old_info["video_kind"] = got.get("video_kind") or old_info.get("video_kind")
+            old_info["scout_mode"] = got.get("scout_mode") or old_info.get("scout_mode")
+            merged_w = list(old_info.get("warnings") or []) + list(got.get("warnings") or [])
+            old_info["warnings"] = bc.normalize_warnings(merged_w)
             if valid_focus is not None and rep_list:
                 nearest_f = min(rep_list, key=lambda r: abs(float(r["t"]) - valid_focus))
                 focus_frame = nearest_f.get("file")
@@ -1866,6 +1910,8 @@ def _handle_cached_archive(
         new_meta["sheet_layout"] = sheet_meta
         new_meta["subtitle_strips"] = sub_strips
         new_meta["hard_sub_detection"] = hard_sub_det
+        new_meta["scout_mode"] = old_info.get("scout_mode")
+        new_meta["warnings"] = bc.normalize_warnings(old_info.get("warnings"))
         bc.atomic_write(meta_path, json.dumps(new_meta, ensure_ascii=False, indent=2))
         if as_json:
             _emit_json(_build_digest_json(
@@ -1920,6 +1966,10 @@ def _emit_skip_json(
             sub_strips = j.get("subtitle_strips") or info.get("subtitle_strips") or []
             if j.get("hard_sub_detection") is not None:
                 hard_sub_det = j.get("hard_sub_detection")
+            if j.get("scout_mode") and not info.get("scout_mode"):
+                info["scout_mode"] = j.get("scout_mode")
+            if j.get("warnings") and not info.get("warnings"):
+                info["warnings"] = bc.normalize_warnings(j.get("warnings"))
         except Exception:
             pass
     _emit_json(_build_digest_json(

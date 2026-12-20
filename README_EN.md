@@ -17,7 +17,7 @@ Lightweight video-reading Agent Skill & CLI for AI Agents — turn Bilibili, Dou
 </div>
 
 > [!TIP]
-> **For AI Agents**: If a user points you to this repository for installation, follow the 5 steps in [Agent Setup Guide](#for-agents). For day-to-day video reading workflows, follow [SKILL.md](SKILL.md).
+> **For AI Agents**: Ask your agent to install using `https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/docs/install.md` (index: [llms.txt](llms.txt)), or follow the 5 steps in [Agent Setup Guide](#for-agents). For day-to-day video reading workflows, follow [SKILL.md](SKILL.md).
 
 ---
 
@@ -158,7 +158,21 @@ python scripts/video_scene_frames.py "https://www.youtube.com/watch?v=ExampleID"
 | `--cookies-from-browser` / `--cookies` / `--proxy` | Both | Explicitly pass browser cookies, `cookies.txt`, or proxy for `yt-dlp`/external URLs (or via `VIDEO_DIGEST_YTDLP_*` / `VIDEO_DIGEST_PROXY`; never reads browser cookies implicitly) |
 | `--subtitle-strip auto\|on\|off` | Both | Generate `<= 3` hard-subtitle strip sheets (`video_digest.py` defaults to `auto`) |
 | `--whisper` | `video_digest.py` | Optional local speech-to-text via `faster-whisper` when no platform subtitles exist |
-| `--json` | Both | Send progress logs to `stderr` and emit single-line JSON to `stdout` |
+| `--json` | Both | Send progress logs to `stderr` and emit single-line JSON to `stdout` (includes `schema_version: "1.0"`, normalized `warnings[]`, and `scout_mode`) |
+
+---
+
+## Platform Status & FAQ
+
+| Platform | Status | Login-Free Capabilities | Notes & Fallbacks |
+| :--- | :--- | :--- | :--- |
+| **Bilibili** | Stable | Metadata, multi-part/collections, timelines, public subs, danmaku spikes, keyframes | AI subtitles and reliable `1080p` usually need QR login; mismatched `ai-zh` tracks or `-352` are dropped and reported in `warnings` |
+| **Douyin** | Working | Stdlib resolver for videos and ffmpeg-free image posts | Share-page changes or risk limits may trigger `yt-dlp` fallback |
+| **YouTube / External** | Optional (`yt-dlp`) | Direct HTTP media works without `yt-dlp`; chapters, playlists, manual-first captions with `yt-dlp` | Supports explicit `--cookies-from-browser`/`--cookies`/`--proxy` when gated |
+| **Local Video / Audio** | Stable | Sidecar `.srt`/`.vtt`/`.ass` & embedded text subs; audio-only inputs skip frame extraction | Opt-in `--whisper` when no captions exist |
+
+- **Does it require an API key or desktop app?** No — your host multimodal agent reads the generated `index.md`, contact sheets, and frames directly.
+- **Is `ffmpeg` required?** Yes for video keyframe extraction (only Douyin image-only posts, `--no-frames`, and `--list-pages` skip it).
 
 ---
 

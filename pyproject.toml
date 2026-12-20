@@ -4,16 +4,32 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "video-digest"
-version = "1.6.0"
+version = "1.6.1"
 description = "Lightweight video-reading Agent Skill & CLI for Bilibili, Douyin, YouTube, direct HTTP media, and local files."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.10"
+authors = [{ name = "Mo1ssanite" }]
+keywords = ["agent-skill", "video", "bilibili", "douyin", "youtube", "cli", "keyframes", "subtitles"]
+classifiers = [
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Environment :: Console",
+    "Topic :: Multimedia :: Video",
+]
 dependencies = [
     "numpy>=1.24",
     "Pillow>=10.0",
     "qrcode>=7.4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Mo1ssanite/video-digest"
+Repository = "https://github.com/Mo1ssanite/video-digest"
+Issues = "https://github.com/Mo1ssanite/video-digest/issues"
 
 [project.optional-dependencies]
 ytdlp = ["yt-dlp>=2024.1.0"]

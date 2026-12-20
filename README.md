@@ -83,11 +83,10 @@
 复制下面这段话发给你的 Agent 即可：
 
 ```text
-帮我安装这个看视频技能：https://github.com/Mo1ssanite/video-digest
-请按仓库 README 里的「Agent 看这里」步骤完成安装、轻量依赖配置、ffmpeg 检查和验证；不要默认安装本地语音转录模型，装完后再问我是否需要扫码登录 B 站。
+帮我安装 video-digest：https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/docs/install.md
 ```
 
-或者**直接把本仓库链接丢给你的 Agent 并说一句“帮我装上这个技能”**，Agent 会自动按下方指路牌完成配置。
+（完整索引见 [llms.txt](llms.txt)，也可直接把本仓库链接发给 Agent 并按下方指路牌执行。）
 
 <a id="for-agents"></a>
 ### Agent 看这里（自动安装指路牌 / For AI Agents）
@@ -243,7 +242,7 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | `--range "35:00-55:00"` | `video_scene_frames.py` | 对指定时间区间远程 HTTP Range 局部高密度下钻，复用已有帧并输出独立 `sheets/range_*.jpg` |
 | `--no-snap` | 两者 | 关闭稳态帧对齐，直接取变化峰值时刻 |
 | `--force` | 两者 | 已有输出目录时强制重跑 |
-| `--json` | 两者 | 日志走 `stderr`，`stdout` 仅输出干净的结构化 JSON |
+| `--json` | 两者 | 日志走 `stderr`，`stdout` 仅输出单行结构化 JSON（含 `schema_version: "1.0"`、归一化 `warnings[]`、`scout_mode`） |
 | `--no-frames` | `video_digest.py` | 只取平台字幕与信息，不抽帧（无需 `ffmpeg`） |
 | `--no-comments` / `--no-summary` | `video_digest.py` | 分别跳过 B 站置顶热评或官方 AI 总结与章节 |
 | `--subtitle-strip auto\|on\|off` | 两者 | 底部硬字幕校对条带拼图（`video_digest.py` 默认 `auto`：仅对无人工字幕且检测到硬字幕时零流量生成 `≤3` 张；可用 `--no-subtitle-strip` 关闭） |
@@ -256,6 +255,21 @@ python scripts/video_scene_frames.py "https://www.bilibili.com/video/BV1xx411c7m
 | `--crop bottom` | `video_scene_frames.py` | 配合 `--at` 或 `--find` 裁切放大局部区域（支持 `bottom/top/center/left/right` 或 `x,y,w,h`） |
 | `--cookies-from-browser` / `--cookies` / `--proxy` | 两者 | 显式为 `yt-dlp` 与外链请求指定浏览器 Cookie（如 `chrome`）、`cookies.txt` 或代理（也可用环境变量 `VIDEO_DIGEST_YTDLP_COOKIES_FROM_BROWSER`、`VIDEO_DIGEST_YTDLP_COOKIES`、`VIDEO_DIGEST_PROXY`；默认绝不自动读取浏览器 Cookie） |
 | `--dry` | `video_scene_frames.py` | 仅在探路流上试跑选点，不拉取 `1080p` 帧 |
+
+---
+
+## 平台状态与常见问答
+
+| 平台 | 当前状态 | 无需登录可用能力 | 已知波动与替代方式 |
+| :--- | :--- | :--- | :--- |
+| **B 站** | 稳定 | 元数据、多 P/合集、简介/评论时间轴、公开字幕、弹幕高能、免登录抽帧 | AI 字幕与稳定 `1080p` 通常需扫码登录；偶发 `ai-zh` 串台或 `-352` 时自动丢弃/告警（见 `warnings`） |
+| **抖音** | 可用 | 纯标准库直连视频与免 `ffmpeg` 图文 | 分享页结构或风控可能波动；失败时自动尝试回退 `yt-dlp` |
+| **YouTube / 其他** | 按需扩展 | HTTP 直链免 `yt-dlp` 直拉；装 `yt-dlp` 后支持字幕/章节/播单与双流 Range | 海外站点可能要求登录或代理，支持显式 `--cookies-from-browser`/`--cookies`/`--proxy` |
+| **本地视频 / 音频** | 稳定 | 自动读取外挂 `.srt`/`.vtt`/`.ass` 与内封软字幕，纯音频自动跳过抽帧 | 无字幕时按需传 `--whisper` |
+
+- **是否需要 API Key 或额外桌面端？** 不需要。工具只负责把视频转为本地 `index.md`、联系表与原帧，由你现有的多模态 Agent 直接阅读。
+- **没有 `ffmpeg` 可以运行吗？** 除抖音图文笔记与 `--no-frames` / `--list-pages` 外，视频抽帧必须安装 `ffmpeg` 和 `ffprobe`。
+- **支持评论、点赞或自动刷号吗？** 不支持。本项目坚持纯只读信息提取边界。
 
 ---
 

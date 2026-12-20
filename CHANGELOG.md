@@ -2,6 +2,13 @@
 
 All notable changes to `video-digest` are documented in this file.
 
+## [v1.6.1] - 2026-12-20
+
+### Added & Improved
+- **B 站 `ai-zh` 字幕串台与极端语速拦截**：新增 `validate_subtitle_segments()`，不再受 `cid_in_url` 限制，统一拦截时长显著越界（`> max(dur*1.15+15, dur+20)`）与 AI 字幕密度异常（≥80 单元且 `>16 词/秒`）；`get_subtitles_full()` 新增可选 `warnings_out`（含 `-352` 风控告警），异常丢弃时在 `index.md` 与 `--json` 中明确提示。
+- **`--json` 稳定契约与全覆盖回跳时间戳**：全部 `--json` 出口统一新增 `schema_version: "1.0"`、归一化 `warnings[]`（`[{"code", "message"}]`）与 `scout_mode`；强化 `bili_jump()` 在拼接新时间戳前移除旧 `t=` 参数，并为 `index.md` 焦点时间与官方 AI 总结大纲/要点补齐可点击跳转链接。
+- **Agent 自装与分发完善**：新增 `docs/install.md` 与 `llms.txt`，完善 `pyproject.toml` PyPI 元数据，并在中英文 README 增补平台支持状态与常见问答。
+
 ## [v1.6.0] - 2026-12-18
 
 ### Added & Improved

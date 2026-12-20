@@ -42,7 +42,7 @@ description: >-
    ```
    全时长参数自动适配（短片封顶 8～18 帧且小体积直拉，20m+ 长片阶梯扩至 54～90 帧并降探路 fps）。外链站点仅在显式传入 `--cookies-from-browser` / `--cookies` / `--proxy`（或设置 `VIDEO_DIGEST_YTDLP_*` / `VIDEO_DIGEST_PROXY`）时启用认证或代理，绝不自动读取浏览器 Cookie。
 
-2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON，重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`sections`、`media_kind`、`focus_time`、`cache_upgraded`。
+2. **解析 stdout JSON**：进度日志走 `stderr`，`stdout` 仅输出单行 JSON（含 `schema_version: "1.0"`），重点关注 `index_md`、`contact_sheets`、`subtitle_strips`、`frame_count`、`subtitle_source`、`is_long_video`、`sections`、`media_kind`、`scout_mode`、`focus_time`、`warnings`（如 `bili_subtitle_mismatch` 串台丢弃、`anonymous_bili_no_subtitles`）、`cache_upgraded`。
 
 3. **渐进式阅读与画字互校**：
    - **看图顺序**：先看 `contact_sheets` 把握全片节奏，再按需读 `frames/` 中对应秒数原图；若返回 `subtitle_strips` 可顺手通扫硬字幕（误触装饰条忽略即可，下次加 `--no-subtitle-strip`）。

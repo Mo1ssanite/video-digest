@@ -48,8 +48,32 @@ REFERER = "https://www.bilibili.com"
 # Bilibili DASH video quality IDs
 QN_360, QN_480, QN_720, QN_1080, QN_1080P60 = 16, 32, 64, 80, 116
 
+# Structured --json output contract version
+JSON_SCHEMA_VERSION = "1.0"
+
 # Permanently unavailable video codes (deleted / private / restricted)
 PERMANENT_VIEW_CODES = {-404, 62002, 62004, 62012}
+
+
+def normalize_warnings(warnings) -> list:
+    """Normalize string or dict warnings into deduplicated [{'code': str, 'message': str}]."""
+    out = []
+    seen = set()
+    for item in (warnings or []):
+        if isinstance(item, dict):
+            code = str(item.get("code") or "warning").strip() or "warning"
+            msg = str(item.get("message") or item.get("msg") or "").strip()
+        else:
+            code = "warning"
+            msg = str(item or "").strip()
+        if not msg:
+            continue
+        key = (code, msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"code": code, "message": msg})
+    return out
 
 _ANON_BUVID_CACHE = None
 _WBI_KEY_CACHE = {"key": "", "ts": 0.0}
@@ -1534,17 +1558,31 @@ def material_notice(ai_note="", source_kind="bilibili"):
     return "\n".join(lines)
 
 
+def _strip_query_param(url: str, param: str) -> str:
+    """Remove a query parameter (e.g. 't') from a URL while preserving remaining params and order."""
+    parsed = urllib.parse.urlsplit(str(url))
+    if not parsed.query:
+        return str(url)
+    kept = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() != param.lower()
+    ]
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(kept), parsed.fragment))
+
+
 def bili_jump(url, seconds, page=1):
     """Build clickable timestamp URL for Bilibili (with ?p=N when needed) or YouTube."""
     if not url or not is_url(url):
         return ""
-    sec = int(seconds)
-    lower = url.lower()
+    sec = max(0, int(seconds))
+    clean = _strip_query_param(str(url), "t")
+    lower = clean.lower()
     if "youtube.com" in lower or "youtu.be" in lower:
-        sep = "&" if "?" in url else "?"
-        return "%s%st=%ds" % (url, sep, sec)
-    if is_bili(url):
-        base = url
+        sep = "&" if "?" in clean else "?"
+        return "%s%st=%ds" % (clean, sep, sec)
+    if is_bili(clean):
+        base = clean
         if int(page or 1) > 1 and not re.search(r"[?&]p=\d+", base):
             sep0 = "&" if "?" in base else "?"
             base = "%s%sp=%d" % (base, sep0, int(page))
@@ -2166,7 +2204,51 @@ def _emit_sub_warn(msg: str, warn_fn=None) -> None:
         print(msg, file=sys.stderr)
 
 
-def _pick_valid_subtitle(subs: list, marker: str, cookie: str, dur_val: float, allow_dur_check_for_ai: bool, warn_fn, attempt: int):
+_SUB_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_SUB_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+
+
+def validate_subtitle_segments(segs, duration: float = 0.0, *, is_ai: bool = False):
+    """Validate subtitle segments against duration overflow and extreme AI speech density.
+
+    Returns (ok, code, reason).
+    """
+    if not segs:
+        return False, "empty_subtitle", "字幕内容为空"
+    dur_val = float(duration or 0.0)
+    if dur_val > 0.0:
+        max_end = max(float(s[1] or 0.0) for s in segs)
+        limit = max(dur_val * 1.15 + 15.0, dur_val + 20.0)
+        if max_end > limit:
+            return (
+                False,
+                "bili_subtitle_mismatch",
+                "字幕末尾时间戳(%.0fs)显著超出视频时长(%.0fs)，疑似串台已丢弃" % (max_end, dur_val),
+            )
+        if is_ai and dur_val >= 15.0:
+            joined = "".join(str(s[2] or "") for s in segs)
+            cjk_cnt = len(_SUB_CJK_RE.findall(joined))
+            word_cnt = len(_SUB_WORD_RE.findall(joined))
+            units = cjk_cnt + word_cnt
+            if units >= 80 and (units / dur_val) > 16.0:
+                return (
+                    False,
+                    "bili_subtitle_anomaly",
+                    "AI 字幕密度异常(%.1f 词/秒，视频时长 %.0fs)，疑似串台已丢弃" % (units / dur_val, dur_val),
+                )
+    return True, "", ""
+
+
+def _pick_valid_subtitle(
+    subs: list,
+    marker: str,
+    cookie: str,
+    dur_val: float,
+    allow_dur_check_for_ai: bool,
+    warn_fn,
+    attempt: int,
+    warnings_out: list = None,
+):
     cc = [s for s in subs if not str(s.get("lan", "")).startswith("ai")]
     ai = [s for s in subs if str(s.get("lan", "")).startswith("ai")]
     for lang_pred in (_is_zh_lan, _is_en_lan):
@@ -2181,15 +2263,23 @@ def _pick_valid_subtitle(subs: list, marker: str, cookie: str, dur_val: float, a
                 can_dur_check = (dur_val > 0) and (allow_dur_check_for_ai or not is_ai)
                 if not cid_in_url and not can_dur_check:
                     _emit_sub_warn("    [warn] 字幕 URL 与 cid 不符，丢弃重试（第 %d 次）" % (attempt + 1), warn_fn)
+                    if warnings_out is not None:
+                        warnings_out.append({
+                            "code": "bili_subtitle_mismatch",
+                            "message": "字幕 URL 与当前分 P 的 cid 不符，已丢弃",
+                        })
                     continue
                 segs = fetch_subtitle_segments(sub_url, cookie)
-                if not cid_in_url and can_dur_check and segs:
-                    last_end = float(segs[-1][1] or 0.0)
-                    if last_end > dur_val + 15.0:
+                if segs:
+                    # Validate duration & AI density regardless of cid_in_url to catch silent server mismatches.
+                    ok_sub, w_code, w_msg = validate_subtitle_segments(segs, dur_val, is_ai=is_ai)
+                    if not ok_sub:
                         _emit_sub_warn(
-                            "    [warn] 字幕时长(%.0fs)超出视频时长(%.0fs)，丢弃串台字幕（第 %d 次）" % (last_end, dur_val, attempt + 1),
+                            "    [warn] %s（第 %d 次）" % (w_msg, attempt + 1),
                             warn_fn,
                         )
+                        if warnings_out is not None:
+                            warnings_out.append({"code": w_code, "message": w_msg})
                         continue
                 text = join_subtitle_text(segs)
                 if text:
@@ -2198,12 +2288,22 @@ def _pick_valid_subtitle(subs: list, marker: str, cookie: str, dur_val: float, a
     return None
 
 
-def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.0, player_v2_out=None):
+def get_subtitles_full(
+    bvid,
+    cid,
+    aid=None,
+    cookie="",
+    warn_fn=None,
+    duration=0.0,
+    player_v2_out=None,
+    warnings_out: list = None,
+):
     """Fetch Bilibili subtitles: prioritize wbi/v2 with early stop on authoritative empty, fallback to player/v2."""
     if not cid:
         return "", "无字幕", "", []
     marker = str(cid)
     dur_val = float(duration or 0.0)
+    attempt_warnings = []
     for attempt in range(3):
         d_wbi = wbi_api(
             "https://api.bilibili.com/x/player/wbi/v2",
@@ -2211,7 +2311,10 @@ def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.
             cookie=cookie,
         )
         if isinstance(d_wbi, dict) and (d_wbi.get("_risk_controlled") or d_wbi.get("code") == -352):
-            _emit_sub_warn("    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）", warn_fn)
+            msg = "B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）"
+            _emit_sub_warn("    [warn] " + msg, warn_fn)
+            if warnings_out is not None:
+                warnings_out.append({"code": "bili_risk_controlled", "message": msg})
             return "", "无字幕", "", []
 
         wbi_ok = isinstance(d_wbi, dict) and d_wbi.get("code") == 0
@@ -2221,12 +2324,21 @@ def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.
             subs = ((d_wbi.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
             if subs:
                 picked = _pick_valid_subtitle(
-                    subs, marker, cookie, dur_val, allow_dur_check_for_ai=False, warn_fn=warn_fn, attempt=attempt
+                    subs,
+                    marker,
+                    cookie,
+                    dur_val,
+                    allow_dur_check_for_ai=False,
+                    warn_fn=warn_fn,
+                    attempt=attempt,
+                    warnings_out=attempt_warnings,
                 )
                 if picked is not None:
                     return picked
             else:
                 if attempt >= 1:
+                    if warnings_out is not None and attempt_warnings:
+                        warnings_out.extend(attempt_warnings)
                     return "", "无字幕", "", []
                 jitter(0.3, 0.7)
                 continue
@@ -2236,19 +2348,31 @@ def get_subtitles_full(bvid, cid, aid=None, cookie="", warn_fn=None, duration=0.
                 cookie,
             )
             if isinstance(d_v2, dict) and (d_v2.get("_risk_controlled") or d_v2.get("code") == -352):
-                _emit_sub_warn("    [warn] B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）", warn_fn)
+                msg = "B 站字幕接口触发 -352 风控（可能缺少设备指纹 buvid3 或凭证异常，可重新运行 bili_login.py 扫码）"
+                _emit_sub_warn("    [warn] " + msg, warn_fn)
+                if warnings_out is not None:
+                    warnings_out.append({"code": "bili_risk_controlled", "message": msg})
                 return "", "无字幕", "", []
             if isinstance(d_v2, dict) and d_v2.get("code") == 0:
                 subs_v2 = ((d_v2.get("data") or {}).get("subtitle") or {}).get("subtitles") or []
                 if subs_v2:
                     picked = _pick_valid_subtitle(
-                        subs_v2, marker, cookie, dur_val, allow_dur_check_for_ai=True, warn_fn=warn_fn, attempt=attempt
+                        subs_v2,
+                        marker,
+                        cookie,
+                        dur_val,
+                        allow_dur_check_for_ai=True,
+                        warn_fn=warn_fn,
+                        attempt=attempt,
+                        warnings_out=attempt_warnings,
                     )
                     if picked is not None:
                         return picked
 
         if attempt < 2:
             jitter(1.0, 2.0)
+    if warnings_out is not None and attempt_warnings:
+        warnings_out.extend(attempt_warnings)
     return "", "无字幕", "", []
 
 

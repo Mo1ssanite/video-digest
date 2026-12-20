@@ -979,6 +979,8 @@ def process(
                 return ms.load_cached_frames_result(outroot / name, media, log_fn=log)
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_dy_" if media.kind == "douyin" else "vsf_"))
 
+        scout_mode = "local" if media.kind == "local" else ("single_high" if (media.prefer_single_high and not dry and media.high_urls) else "dual_stream")
+        process_warnings = []
         probe_file, meta = ms.acquire_probe_file(media, tmpdir, ops, dry=dry)
 
         if media.kind == "bilibili":
@@ -1073,7 +1075,15 @@ def process(
 
         if dry:
             log("[4/4] --dry，不取帧")
-            return {"meta": meta, "points": points, "frames": [], "name": name, "sheet_layout": {}}
+            return {
+                "meta": meta,
+                "points": points,
+                "frames": [],
+                "name": name,
+                "sheet_layout": {},
+                "scout_mode": scout_mode,
+                "warnings": bc.normalize_warnings(process_warnings),
+            }
 
         outdir = outroot / name
         t0 = time.time()
@@ -1136,6 +1146,7 @@ def process(
             "source": str(src),
             "name": name,
             "media_kind": "video",
+            "scout_mode": scout_mode,
             "probe": meta,
             "bili": media.meta_summary if media.meta_field == "bili" else None,
             "douyin": media.meta_summary if media.meta_field == "douyin" else None,
@@ -1146,6 +1157,7 @@ def process(
                 "max_frames": eff_max, "min_gap": eff_gap,
                 "cover_ratio": cover_ratio, "dedupe_threshold": dedupe_thr,
                 "pct": pct, "sample_fps": eff_fps, "snap_stable": snap_stable,
+                "scout_mode": scout_mode,
             },
             "points": points,
             "focus_time": valid_focus,
@@ -1153,6 +1165,7 @@ def process(
             "sheet_layout": sheet_meta,
             "subtitle_strips": subtitle_strips,
             "hard_sub_detection": hard_sub_det,
+            "warnings": bc.normalize_warnings(process_warnings),
             "frames": (
                 [{"t": t, "file": f, "representative": True} for t, f in frames]
                 + [{"t": t, "file": f, "representative": False} for t, f in skipped]
@@ -2145,7 +2158,10 @@ def main():
                 gap=a.gap, make_sheet=sheet_mode,
             )
             if a.json:
-                print(json.dumps(res, ensure_ascii=False))
+                out_res = dict(res)
+                out_res.setdefault("schema_version", bc.JSON_SCHEMA_VERSION)
+                out_res["warnings"] = bc.normalize_warnings(out_res.get("warnings"))
+                print(json.dumps(out_res, ensure_ascii=False))
             else:
                 log(
                     f"[--find] 命中 {len(res['matches'])} 条 | 复用 {res['reused_count']} 帧 / 补抽 {res['grabbed_count']} 帧"
@@ -2167,7 +2183,10 @@ def main():
                 crop_spec=a.crop,
             )
             if a.json:
-                print(json.dumps(res, ensure_ascii=False))
+                out_res = dict(res)
+                out_res.setdefault("schema_version", bc.JSON_SCHEMA_VERSION)
+                out_res["warnings"] = bc.normalize_warnings(out_res.get("warnings"))
+                print(json.dumps(out_res, ensure_ascii=False))
             else:
                 log(
                     f"[--range] {res['range_label']} | {res['frame_count']} 帧"
@@ -2185,6 +2204,7 @@ def main():
             if a.json:
                 print(json.dumps({
                     "ok": True,
+                    "schema_version": bc.JSON_SCHEMA_VERSION,
                     "mode": "at",
                     "name": res["name"],
                     "out_dir": res["out_dir"],
@@ -2195,6 +2215,7 @@ def main():
                     "sheet_layout": res.get("sheet_layout") or {},
                     "frame_count": len(res["frames"]),
                     "duration": res["duration"],
+                    "warnings": bc.normalize_warnings(res.get("warnings")),
                 }, ensure_ascii=False))
             return 0
 
@@ -2217,6 +2238,7 @@ def main():
             rep_frames = bc.normalize_frames(info.get("frames"), representative_only=True)
             payload = {
                 "ok": True,
+                "schema_version": bc.JSON_SCHEMA_VERSION,
                 "name": info["name"],
                 "out_dir": str(outdir),
                 "meta_json": str(outdir / "meta.json") if not a.dry else None,
@@ -2228,14 +2250,16 @@ def main():
                 "points": info.get("points") or [],
                 "focus_time": info.get("focus_time"),
                 "video_kind": info.get("video_kind"),
+                "scout_mode": info.get("scout_mode"),
                 "duration": (info.get("meta") or info.get("probe") or {}).get("duration"),
                 "skipped": bool(info.get("skipped")),
+                "warnings": bc.normalize_warnings(info.get("warnings")),
             }
             print(json.dumps(payload, ensure_ascii=False))
         return 0
     except (ValueError, RuntimeError, bc.BiliError, subprocess.TimeoutExpired) as e:
         if a.json:
-            print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False))
+            print(json.dumps({"ok": False, "schema_version": bc.JSON_SCHEMA_VERSION, "error": str(e)}, ensure_ascii=False))
         else:
             bc.safe_print(f"[失败] {e}", stream=sys.stderr)
         return 1

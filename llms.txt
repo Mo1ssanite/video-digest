@@ -1,0 +1,30 @@
+# video-digest
+
+> 面向 AI Agent 的轻量只读看视频 Skill & CLI。支持 B 站、抖音、YouTube/`yt-dlp`、HTTP 直链音视频与本地文件；默认仅依赖 `ffmpeg` 与 `numpy`/`Pillow`/`qrcode`，免本地 Whisper/OCR，输出 `index.md`、自适应联系表与结构化单行 `--json`。
+
+## Docs
+- Install & upgrade guide (for agents): https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/docs/install.md
+- Agent workflow & rules: https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/SKILL.md
+- README (ZH): https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/README.md
+- README (EN): https://raw.githubusercontent.com/Mo1ssanite/video-digest/main/README_EN.md
+
+## Core Commands
+- Health check: `python scripts/video_digest.py --doctor --json`
+- Full digest (subtitles + keyframes + index.md): `python scripts/video_digest.py "<url_or_path>" --json`
+- Multi-part / collection TOC (no ffmpeg): `python scripts/video_digest.py "<url>" --list-pages --json`
+- Visual-only frames: `python scripts/video_scene_frames.py "<url_or_path>" --json`
+- Subtitle term lookup + zoomed crops: `python scripts/video_scene_frames.py "<out_dir_or_url>" --find "term1,term2" --crop bottom --json`
+- Remote interval drill-down: `python scripts/video_scene_frames.py "<out_dir_or_url>" --range "35:00-55:00" --json`
+- Exact timestamp shots: `python scripts/video_scene_frames.py "<url_or_path>" --at "02:40,165.5" --crop bottom --json`
+
+## JSON Output Contract (`--json`)
+- `schema_version`: `"1.0"`
+- `ok`: boolean
+- `warnings`: deduplicated array of `{"code": string, "message": string}` (e.g., `bili_subtitle_mismatch`, `bili_subtitle_anomaly`, `bili_risk_controlled`, `anonymous_bili_no_subtitles`)
+- `scout_mode`: `"local"` | `"single_high"` | `"dual_stream"`
+- `sections`: compact long-video navigation map (`start`, `end`, `label`, `lines` `Lx-Ly`, `frame_count`, `sheets`)
+
+## Boundaries
+- Read-only; accesses publicly visible content only (no write/comment actions, no CAPTCHA/paywall bypass).
+- `ffmpeg`/`ffprobe` are required for video extraction (no silent low-res fallback when missing).
+- Optional extensions (`yt-dlp`, `faster-whisper`) are never installed by default.

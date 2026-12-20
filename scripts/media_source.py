@@ -280,6 +280,7 @@ def load_cached_frames_result(archive_dir: Path, media: ResolvedMedia, log_fn=No
         log_fn(f"      [跳过] 已有{label}: {archive_dir}（--force 重跑）")
     prev_frames, prev_sheets, prev_layout = [], [], {}
     prev_strips, prev_det = [], None
+    prev_scout_mode, prev_warnings = None, []
     fallback_meta = {
         "width": media.width,
         "height": media.height,
@@ -296,6 +297,8 @@ def load_cached_frames_result(archive_dir: Path, media: ResolvedMedia, log_fn=No
             prev_layout = j.get("sheet_layout") or {}
             prev_strips = j.get("subtitle_strips") or []
             prev_det = j.get("hard_sub_detection")
+            prev_scout_mode = j.get("scout_mode")
+            prev_warnings = bc.normalize_warnings(j.get("warnings"))
             if media.kind == "url" and isinstance(j.get("probe"), dict):
                 meta = j["probe"]
         except Exception as e:
@@ -310,6 +313,8 @@ def load_cached_frames_result(archive_dir: Path, media: ResolvedMedia, log_fn=No
         "sheet_layout": prev_layout,
         "subtitle_strips": prev_strips,
         "hard_sub_detection": prev_det,
+        "scout_mode": prev_scout_mode,
+        "warnings": prev_warnings,
         "skipped": True,
     }
     if media.media_kind == "images":
