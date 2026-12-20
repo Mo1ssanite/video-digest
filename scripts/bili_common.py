@@ -95,8 +95,16 @@ def is_url(s):
     return str(s).lower().startswith(("http://", "https://"))
 
 
+_BARE_BV_RE = re.compile(r"^BV[0-9A-Za-z]{10}(?:\?[^\s]+)?$")
+
+
 def is_bili(s):
-    return bool(re.search(r"bilibili\.com|b23\.tv", str(s), re.I))
+    raw = str(s or "").strip()
+    if re.search(r"bilibili\.com|b23\.tv", raw, re.I):
+        return True
+    if _BARE_BV_RE.match(raw) and not os.path.exists(raw):
+        return True
+    return False
 
 
 _URL_EXTRACT_RE = re.compile(r"https?://[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]+", re.I)

@@ -1242,5 +1242,26 @@ class TestV102Enhancements(VideoDigestTestBase):
         self.assertNotIn("提取自简介", md_off)
 
 
+class TestRegressionGuards(unittest.TestCase):
+    def test_is_bili_accepts_bare_bv(self):
+        self.assertTrue(bc.is_bili("BV1QFepznEoz"))
+        self.assertTrue(bc.is_bili("BV1QFepznEoz?p=2"))
+        self.assertFalse(bc.is_bili("not-a-bv.mp4"))
+
+    def test_gather_local_rejects_missing_or_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            missing = os.path.join(td, "not-exist.mp4")
+            with self.assertRaises(FileNotFoundError):
+                vd.gather_local(missing)
+            with self.assertRaises(IsADirectoryError):
+                vd.gather_local(td)
+
+    def test_grab_at_rejects_non_archive_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("bili_common.require_ffmpeg"):
+                with self.assertRaises(RuntimeError):
+                    vsf.grab_at(td, td, [1.0])
+
+
 if __name__ == "__main__":
     unittest.main()

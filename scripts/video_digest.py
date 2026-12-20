@@ -371,6 +371,13 @@ def load_local_subtitles(media_path, log_fn=None):
 
 
 def gather_local(path, enable_whisper=False, whisper_model="base", whisper_lang=None):
+    local_p = Path(str(path)).expanduser()
+    if not local_p.exists():
+        raise FileNotFoundError(f"本地视频文件不存在: {path}")
+    if local_p.is_dir():
+        raise IsADirectoryError(
+            f"输入是目录而非视频文件: {path}（若需对已归档目录精查，请使用 --find / --range / --at）"
+        )
     meta = vsf.probe(path) or {}
     duration = meta.get("duration") or 0
     is_audio = bool(
@@ -1363,6 +1370,13 @@ def main():
                     }
                     process_src = str(local_vid) if local_vid else src
             else:
+                local_src_p = Path(str(src)).expanduser()
+                if not local_src_p.exists():
+                    raise FileNotFoundError(f"本地视频文件不存在: {src}")
+                if local_src_p.is_dir():
+                    raise IsADirectoryError(
+                        f"输入是目录而非视频文件: {src}（若需对已归档目录精查，请使用 --find / --range / --at）"
+                    )
                 if (not a.no_frames) or a.whisper:
                     bc.require_ffmpeg(need_ffprobe=True)
                 if not a.force:

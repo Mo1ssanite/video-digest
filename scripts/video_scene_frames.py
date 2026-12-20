@@ -1347,13 +1347,31 @@ def grab_at(
     tmpdir = None
     outroot = Path(outroot)
     ops = sys.modules[__name__]
+    archive_outdir = None
+    archive_name = None
+    media_src = src
+    src_path = Path(str(src or "").strip()).expanduser()
+    if src_path.is_dir():
+        meta_file = src_path / "meta.json"
+        if not meta_file.is_file():
+            raise RuntimeError(f"输入是目录而非视频文件或有效视频档案目录: {src}")
+        try:
+            mj = json.loads(meta_file.read_text(encoding="utf-8"))
+        except Exception as e:
+            raise RuntimeError(f"无法解析档案目录的 meta.json: {e}") from e
+        origin = str(((mj.get("info") or {}).get("url") or mj.get("source") or "")).strip()
+        if not origin:
+            raise RuntimeError(f"档案目录缺少原始视频来源，无法定点补抽: {src_path}")
+        media_src = bc.extract_source(origin)
+        archive_outdir = src_path
+        archive_name = src_path.name
     try:
-        media = ms.resolve_media(src, ops, name_override=name_override, bili_view=bili_view, for_spot=True)
+        media = ms.resolve_media(media_src, ops, name_override=name_override, bili_view=bili_view, for_spot=True)
         if media.media_kind == "images":
             raise RuntimeError("该抖音链接为图文作品，无需按时间点补抽视频帧")
         if media.media_kind == "audio":
             raise RuntimeError("输入为纯音频文件（无视频画面流），请改用 video_digest.py 处理（可选 --whisper 转录）")
-        name = media.name
+        name = archive_name or media.name
         if media.kind == "url":
             tmpdir = Path(tempfile.mkdtemp(prefix="vsf_at_"))
             if media.high_urls:
@@ -1369,12 +1387,14 @@ def grab_at(
             points = valid_raw
         points = expand_with_pad(points, pad_sec=pad_val, duration=real_dur)
 
-        outdir = outroot / name
+        outdir = archive_outdir if archive_outdir is not None else (outroot / name)
         log(f"[2/2] 按需定点抽帧（{len(points)} 个时刻: {', '.join(f'{t:.2f}s' for t in points)}）...")
         frames = ms.grab_media_frames(
             media, points, outdir / "frames", media.local_path, tmpdir, ops,
             gap=gap, reuse_existing=True, verbose=False,
         )
+        if not frames:
+            raise RuntimeError("未能抽取到任何有效画面帧（请检查视频来源或时间点是否超出时长）")
 
         frame_items = []
         crops = []
