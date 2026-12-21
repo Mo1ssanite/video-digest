@@ -32,7 +32,9 @@ description: >-
 
 ## 2. Agent 标准工作流
 
-> **首次自检**：可先运行 `python scripts/video_digest.py --doctor --json`（macOS/Linux 若无 `python` 请用 `python3`）检查环境与凭证；缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
+> **0. 首次使用 / 首次配置必检（先核对 B 站登录态）**：首次配置本技能，或本会话**第一次**使用本技能（尤其是 B 站视频）前，先运行一次离线只读的 `python scripts/video_digest.py --doctor --json`（macOS/Linux 若无 `python` 请用 `python3`）：
+> - **B 站登录态引导**：只要检测到 `bilibili_credential.configured: false`（或跳过 `--doctor` 直接运行后 JSON 返回 `anonymous_bili: true`），**必须主动向用户说明**：扫码登录 B 站对看懂 B 站视频非常关键（可解锁官方 AI 字幕与稳定 1080p，否则大多数讲解类视频会无字幕），凭证仅保存在本机 `~/.bilibili-cli/credential.json` 并支持自动续期、不经云端、无需提供密码或粘贴 Cookie，**并询问用户是否现在扫码登录**。用户同意则按第 4 节运行 `python scripts/bili_login.py --start --json` 展示二维码并 `poll` 落盘（登录后重跑同链接会自动增量补字幕、不重抽已有帧）；用户明确拒绝则尊重选择以匿名模式继续，本会话不再重复追问。
+> - **依赖与 `ffmpeg` 自检**：缺依赖时在技能目录运行 `python -m pip install -r requirements.txt`（仅装 `numpy`/`Pillow`/`qrcode`，**不要默认装 `faster-whisper`**）；若报错缺 `ffmpeg`，征得用户同意后代装（Windows: `winget install Gyan.FFmpeg` 后开新终端刷新 PATH；macOS: `brew install ffmpeg`；Linux: `sudo apt install ffmpeg`）。
 
 1. **执行脚本（加 `--json`）**（支持 B 站 `?p=N`/`?t=`、合集、App 分享口令、抖音视频与免 `ffmpeg` 图文、HTTP 直链音视频、本地视频/音频；建议用 `-o` 指定当前工作区，在技能目录内未传 `-o` 时自动改落 `~/video-digest-out`）：
    ```bash
@@ -66,7 +68,7 @@ description: >-
 
 ## 4. B 站扫码登录（可选，获取 1080p 与 AI 字幕）
 
-公开 B 站视频无需登录即可抽帧；但 B 站的 AI 字幕和更高清流通常需要登录。当遇到 `anonymous_bili: true` 且无字幕、或用户希望登录 B 站时，**绝不要让用户把 `SESSDATA` / Cookie 粘贴进聊天框**，而是走官方扫码登录把凭证直接落盘到本地：
+公开 B 站视频无需登录即可抽帧；但 B 站的 AI 字幕和更高清流通常需要登录。**首次使用未登录**、遇到 `anonymous_bili: true`（尤其无字幕时）、或用户希望登录 B 站时，应主动向用户说明登录价值并询问是否现在扫码；**绝不要让用户把 `SESSDATA` / Cookie 粘贴进聊天框**，而是走官方扫码登录把凭证直接落盘到本地：
 
 1. **检查登录状态与诊断**：
    ```bash

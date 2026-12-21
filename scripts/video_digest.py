@@ -959,7 +959,7 @@ def run_doctor() -> dict:
     if not ffmpeg_ok:
         hints.append(f"安装 ffmpeg/ffprobe: {bc.ffmpeg_install_hint()}")
     if not has_cookie:
-        hints.append("如需解锁 B 站 AI 字幕与稳定 1080p，可按需扫码登录: python scripts/bili_login.py --start --json")
+        hints.append("未检测到 B 站本地凭证：首次使用建议主动告知用户扫码登录可解锁 B 站官方 AI 字幕与稳定 1080p（凭证仅存本机、无需粘贴 Cookie），征得同意后运行 python scripts/bili_login.py --start --json")
     if ck_file_cfg and not ck_file_exists:
         hints.append("已配置 VIDEO_DIGEST_YTDLP_COOKIES 或 --cookies，但目标文件不存在，请检查路径")
 

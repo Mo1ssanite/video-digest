@@ -978,6 +978,9 @@ class TestV130Features(VideoDigestTestBase):
         self.assertFalse(doc_miss["ffmpeg"]["ok"])
         self.assertTrue(doc_miss["ffmpeg"]["install_hint"])
         self.assertEqual(doc_miss["bilibili_credential"]["source"], "none")
+        joined_hints = "\n".join(doc_miss.get("hints") or [])
+        self.assertIn("bili_login.py --start --json", joined_hints)
+        self.assertIn("首次使用", joined_hints)
 
         # 29c. Missing source without --doctor fails cleanly with exit 1
         buf_nosrc = io.StringIO()

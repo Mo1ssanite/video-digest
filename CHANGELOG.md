@@ -2,6 +2,11 @@
 
 All notable changes to `video-digest` are documented in this file.
 
+## [v1.6.3] - 2026-12-21
+
+### Improved
+- **首次使用 B 站登录引导**：在 `SKILL.md` 工作流开头新增首次使用/首次配置必检说明（先跑 `--doctor --json`，未配置本地凭证或返回 `anonymous_bili: true` 时主动告知用户扫码登录可解锁 B 站官方 AI 字幕与稳定 1080p，并尊重用户匿名跳过），同步更新 `docs/install.md` 第 5 节与 `video_digest.py` 的 `run_doctor()` 提示文本。
+
 ## [v1.6.2] - 2026-12-20
 
 ### Fixed

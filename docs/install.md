@@ -58,9 +58,9 @@ python -m unittest discover -s tests
 macOS / Linux 若无 `python` 命令，请改用 `python3`。  
 确认 `--doctor --json` 返回 `schema_version: "1.0"` 且 `required_packages`、`ffmpeg.ok` 符合预期，且离线单元测试全部通过。
 
-## 5. 按需引导 B 站扫码登录（可选）
+## 5. 首次配置后主动引导 B 站扫码登录（强烈建议，可跳过）
 
-公开 B 站与抖音视频无需登录即可运行。仅当用户希望解锁 B 站 AI 字幕与稳定 `1080p` 画质时，使用官方扫码登录（**严禁**让用户在聊天中粘贴 Cookie/密钥，也**严禁**回显任何凭证内容）：
+完成第 4 步 `--doctor --json` 后，若看到 `bilibili_credential.configured: false`，请**主动告知用户**：扫码登录 B 站可解锁官方 AI 字幕与稳定 `1080p` 画质（否则多数 B 站讲解类视频会无字幕），凭证仅保存在本机并支持自动续期、不经云端、无需提供密码或粘贴 Cookie，并询问用户是否现在扫码登录。用户同意则按下方命令执行（**严禁**让用户在聊天中粘贴 Cookie/密钥，也**严禁**回显任何凭证内容）；用户选择跳过则尊重决定，以匿名模式继续。
 
 ```bash
 python scripts/bili_login.py --check --json
